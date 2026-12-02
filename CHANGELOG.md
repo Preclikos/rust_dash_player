@@ -3,6 +3,22 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
+## 0.3.12
+
+### All native platforms
+
+- **Manifest and licence calls step around a dead API machine.** When DNS
+  names several addresses for the host, the calls spread over them (two at
+  random, the one with fewer calls in flight wins) and a machine that stops
+  answering is left out for 30 s, doubling up to 5 min; a TCP check and one
+  trial call bring it back. A failed connect moves on at once, and a GET
+  also moves on after a 502/504/503 or a broken body. The rules are the BlackZone clients'
+  own (CLIENT_NETWORK_RULES.md R12), process-wide (`net_balance.rs`).
+- **No change for segments or one-address hosts.** Init and media segments
+  never take this path, and a host with one address goes out on the shared
+  client as before. The only extra work is a DNS check every 60 s per host.
+  The browser build is unchanged: `fetch` picks the address there.
+
 ## 0.3.11
 
 ### Android

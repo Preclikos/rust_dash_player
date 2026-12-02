@@ -20,6 +20,8 @@ mod hdr_tonemap;
 mod lipsync_probe;
 mod manifest;
 mod net;
+#[cfg(not(target_arch = "wasm32"))]
+mod net_balance;
 mod parsers;
 mod present_lead;
 pub mod prof;

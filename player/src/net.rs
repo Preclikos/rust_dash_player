@@ -161,7 +161,7 @@ pub struct HttpClient {
 const STALL_READ_TIMEOUT: Duration = Duration::from_secs(8);
 /// Cap establishing a connection so a dead/blackholed host doesn't hang.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-const STALL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const STALL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Build the reqwest client. On native-tls targets (Win/Linux) this is the
 /// default client (system Schannel/OpenSSL). On rustls targets
@@ -170,6 +170,15 @@ const STALL_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// in Cargo.toml for why we don't use reqwest 0.13's platform-verifier default.
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 fn build_client() -> Client {
+    client_builder(STALL_CONNECT_TIMEOUT)
+        .build()
+        .expect("reqwest client (rustls + webpki-roots)")
+}
+
+/// The player's client settings with the given connect timeout: also what
+/// the per-address clients of `net_balance` are made from.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+pub(crate) fn client_builder(connect: Duration) -> reqwest::ClientBuilder {
     // Pin the rustls crypto provider explicitly: both aws-lc-rs and ring are in
     // the dependency tree, and ClientConfig::builder() PANICS at runtime if the
     // process-default provider is ambiguous. install_default returns Err if one
@@ -193,10 +202,8 @@ fn build_client() -> Client {
         // "video froze, audio crawled" stall). read_timeout fires only on
         // inactivity (no bytes for the duration), so a slow-but-progressing
         // download isn't killed; connect_timeout bounds a dead-server connect.
-        .connect_timeout(STALL_CONNECT_TIMEOUT)
+        .connect_timeout(connect)
         .read_timeout(STALL_READ_TIMEOUT)
-        .build()
-        .expect("reqwest client (rustls + webpki-roots)")
 }
 
 /// Browser: reqwest rides on `fetch`. TLS, connection pooling and timeouts
@@ -215,12 +222,22 @@ fn build_client() -> Client {
     target_arch = "wasm32"
 )))]
 fn build_client() -> Client {
-    // Same stall guards as the rustls path — see the comment there.
-    Client::builder()
-        .connect_timeout(STALL_CONNECT_TIMEOUT)
-        .read_timeout(STALL_READ_TIMEOUT)
+    client_builder(STALL_CONNECT_TIMEOUT)
         .build()
         .expect("reqwest client (system TLS)")
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "android",
+    target_arch = "wasm32"
+)))]
+pub(crate) fn client_builder(connect: Duration) -> reqwest::ClientBuilder {
+    // Same stall guards as the rustls path — see the comment there.
+    Client::builder()
+        .connect_timeout(connect)
+        .read_timeout(STALL_READ_TIMEOUT)
 }
 
 /// A `reqwest::Client` with the SAME TLS configuration the player uses
@@ -351,7 +368,7 @@ impl HttpClient {
         prep: &PreparedRequest,
         post_body: &Option<(Method, Bytes, String)>,
         range: Option<&str>,
-        _kind: RequestKind,
+        kind: RequestKind,
     ) -> Attempt {
         // Method precedence: interceptor override → caller-provided POST →
         // GET default.
@@ -379,11 +396,10 @@ impl HttpClient {
             req = req.body(b.clone());
         }
 
-        match req.send().await {
-            Ok(resp) => {
-                let status = resp.status();
+        match self.execute(req, kind).await {
+            Ok((status, body)) => {
                 if status.is_success() {
-                    match resp.bytes().await {
+                    match body {
                         Ok(b) => match range.and_then(range_len) {
                             // A server or CDN that ignores Range answers 200
                             // with the WHOLE resource: taken as one segment
@@ -419,6 +435,31 @@ impl HttpClient {
                 Attempt::Retry(format!("{}", e).into())
             }
         }
+    }
+
+    /// Sends one request: status, and the body when the status is a
+    /// success. Manifest and licence calls (small, to the host's own API)
+    /// go over every address DNS names for their host (`net_balance`, R12);
+    /// init and media segments (the bulk, from storage/CDN) take the shared
+    /// client exactly as before.
+    async fn execute(
+        &self,
+        req: reqwest::RequestBuilder,
+        kind: RequestKind,
+    ) -> reqwest::Result<(StatusCode, reqwest::Result<Bytes>)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if matches!(kind, RequestKind::Manifest | RequestKind::License) {
+            let f = crate::net_balance::global().send_full(req.build()?).await?;
+            return Ok((f.status, Ok(f.body)));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = kind;
+        let resp = req.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Ok((status, Ok(Bytes::new())));
+        }
+        Ok((status, resp.bytes().await))
     }
 }
 
