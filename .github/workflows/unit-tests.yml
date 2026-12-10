@@ -61,10 +61,22 @@ jobs:
           (cd "$PLAYER_DIR" && bash player/scripts/build-ffmpeg.sh linux) || true
           PREFIX="$PLAYER_DIR/player/vendor/linux-x64"
           test -f "$PREFIX/lib/pkgconfig/libavcodec.pc" || { echo "vendored FFmpeg build failed"; exit 1; }
+          # FFMPEG_DIR, not just PKG_CONFIG_PATH: through pkg-config the
+          # build linked the runner's system FFmpeg (Ubuntu 6.1.1, seen by
+          # ffmpeg_smoke). ffmpeg-sys-next takes FFMPEG_DIR as the explicit
+          # lib + include location and skips pkg-config.
           {
+            echo "FFMPEG_DIR=$PREFIX"
             echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig"
             echo "LD_LIBRARY_PATH=$PREFIX/lib"
           } >> "$GITHUB_ENV"
+
+      - name: Which FFmpeg the build sees
+        run: |
+          pkg-config --modversion libavutil libavcodec || true
+          pkg-config --libs libavcodec || true
+          grep -h '^prefix=' "$PKG_CONFIG_PATH"/libavcodec.pc || true
+          ls "$FFMPEG_DIR/include/libavcodec/version.h" "$FFMPEG_DIR/lib/libavutil.so"*
 
       - name: Engine tests (unit + player/tests)
         run: cargo test -p player --lib --tests
