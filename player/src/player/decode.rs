@@ -59,6 +59,13 @@ impl DecoderHandoff {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
+    /// A decoder was parked: the pipeline that ran it has ended and the
+    /// codec lives on for the next representation, so the frames it already
+    /// delivered stay valid (a direct codec's output buffers included).
+    pub(super) fn is_parked(&self) -> bool {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+
     fn offer(&self, decoder: Box<dyn HwVideoDecoder>) -> Option<Box<dyn HwVideoDecoder>> {
         if !self.wanted.load(Ordering::SeqCst) {
             return Some(decoder);
@@ -503,12 +510,17 @@ pub(super) async fn video_decoder_task(
         if let Some((_, _, ts, ts_scale)) = sample_info.first() {
             let first_pts_us = if *ts_scale > 0 { ts * 1_000_000 / *ts_scale as i64 } else { 0 };
             if decoder.handoff.as_ref().is_some_and(|h| h.past_cutoff(first_pts_us)) {
+                // Out through the end-of-input path: the frames already
+                // decoded (the reorder buffer holds ~4, ~170 ms) still go to
+                // the screen before the decoder is handed over. Dropped here,
+                // the picture stood still for them at every such switch and
+                // the host showed buffering (Google TV Streamer).
                 log::debug!(
                     "[dec] segment {} starts at the switch boundary ({}ms); handing the decoder over",
                     prepared.id,
                     first_pts_us / 1000
                 );
-                return Ok(());
+                break;
             }
         }
 

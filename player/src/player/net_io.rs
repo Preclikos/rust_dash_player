@@ -27,6 +27,13 @@ fn may_download_beside(queued: usize, held: usize, capacity: usize) -> bool {
     queued == 0 || queued + held < capacity
 }
 
+/// Resolves once `soft_end` has come down to `index` or below.
+async fn soft_end_reaches(soft_end: &AtomicUsize, index: usize) {
+    while soft_end.load(Ordering::Relaxed) > index {
+        crate::rt::sleep(SHARED_BUDGET_POLL).await;
+    }
+}
+
 pub(super) async fn download_task(
     segments: Vec<Segment>,
     start_index: usize,
@@ -183,6 +190,13 @@ pub(super) async fn download_task(
             let outcome = tokio::select! {
                 res = download_and_queue(i, seg, sender, &http, stats.as_ref(), track) => Some(res),
                 _ = stop.notified() => None,
+                // A switch that takes over at this very segment: the rest
+                // of the download is NEW's, and finishing it here would
+                // only take the link away from NEW.
+                _ = soft_end_reaches(&soft_end_exclusive, i) => {
+                    log::debug!("[dl] segment {} abandoned: a switch takes over here", i);
+                    None
+                }
             };
             match outcome {
                 Some(Ok(())) => {
@@ -756,6 +770,31 @@ pub(super) fn find_segment_index(segments: &[Segment], target: Duration) -> usiz
     segments.len() - 1
 }
 
+/// Marks a video segment download as in flight in the stats while alive,
+/// with the bytes in so far.
+struct InFlight<'a> {
+    stats: &'a StatsState,
+    received: Arc<AtomicU64>,
+}
+
+impl<'a> InFlight<'a> {
+    fn start(stats: &'a StatsState) -> Self {
+        let received = Arc::new(AtomicU64::new(0));
+        *stats.video_download_in_flight.lock().unwrap() = Some((Instant::now(), Arc::clone(&received)));
+        Self { stats, received }
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        let mut slot = self.stats.video_download_in_flight.lock().unwrap();
+        // During a switch OLD and NEW both download; clear only our own.
+        if slot.as_ref().is_some_and(|(_, r)| Arc::ptr_eq(r, &self.received)) {
+            *slot = None;
+        }
+    }
+}
+
 pub(super) async fn download_and_queue(
     index: usize,
     segment: &Segment,
@@ -764,12 +803,20 @@ pub(super) async fn download_and_queue(
     stats: Option<&Arc<StatsState>>,
     track: crate::debug::Track,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (dl_data, dl_elapsed) = segment
-        .download_bytes(http, RequestKind::Segment)
-        .await
-        .map_err(|e| -> Box<dyn Error + Send + Sync> {
-            format!("segment download: {}", e).into()
-        })?;
+    // The video download in flight, for the ABR engine; cleared however
+    // the download ends (done, failed, or dropped by a stop or a soft end).
+    let in_flight = match (stats, track) {
+        (Some(s), crate::debug::Track::Video) => Some(InFlight::start(s)),
+        _ => None,
+    };
+    let downloaded = match &in_flight {
+        Some(f) => segment.download_bytes_with_progress(http, RequestKind::Segment, &f.received).await,
+        None => segment.download_bytes(http, RequestKind::Segment).await,
+    };
+    drop(in_flight);
+    let (dl_data, dl_elapsed) = downloaded.map_err(|e| -> Box<dyn Error + Send + Sync> {
+        format!("segment download: {}", e).into()
+    })?;
     if let Some(s) = stats {
         // Video only: see `BandwidthEstimator` on why audio skews it.
         if matches!(track, crate::debug::Track::Video) {

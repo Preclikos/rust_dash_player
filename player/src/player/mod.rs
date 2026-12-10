@@ -279,6 +279,11 @@ pub(crate) struct StatsState {
     /// Dual time-weighted EWMA behind `bandwidth_bps_estimate`, fed by video
     /// segment downloads (see [`crate::abr::BandwidthEstimator`]).
     bandwidth_estimator: StdMutex<crate::abr::BandwidthEstimator>,
+    /// The video segment download in progress: when it started and the
+    /// bytes in so far. The estimate only learns from finished downloads; a
+    /// link that collapses mid-segment shows here first
+    /// (`abr::effective_estimate`).
+    video_download_in_flight: StdMutex<Option<(Instant, Arc<AtomicU64>)>>,
     /// Total media bytes downloaded this session — the ABR engine does not
     /// trust the estimate before `ABR_MIN_TOTAL_BYTES` (Shaka's
     /// `abr.minTotalBytes`).
@@ -2453,6 +2458,22 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             + self.stats.content_origin_ms.load(Ordering::Relaxed);
         let buffered_ahead_ms = (self.stats.last_decoded_pts_ms.load(Ordering::Relaxed) - pos).max(0);
         let buffer_target_ms = buffer_target_ms(&self.buffer_config(), cur_bw);
+        // A slow video download in flight, while the buffer runs low (see
+        // `abr::effective_estimate`).
+        let in_flight = self
+            .stats
+            .video_download_in_flight
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(t0, received)| (received.load(Ordering::Relaxed), t0.elapsed()));
+        let effective = crate::abr::effective_estimate(ewma_bps, in_flight, buffered_ahead_ms, buffer_target_ms);
+        if effective < ewma_bps {
+            log::info!(
+                "[abr] the download in flight runs at {effective} bps (estimate {ewma_bps}) with {buffered_ahead_ms} ms left"
+            );
+        }
+        let ewma_bps = effective;
         let now = self.abr_epoch.elapsed();
         let mut backoff = self.abr_backoff.lock().unwrap();
         let input = crate::abr::AbrInput {

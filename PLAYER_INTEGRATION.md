@@ -429,7 +429,10 @@ What keeps a fluctuating connection from switching back and forth
   up-switch on a link that carries the new rung with the usual margin keeps
   only 20 s of the buffer when at least two segments more are downloaded:
   the rest is fetched again at the better rung, which then shows ~20 s
-  sooner. Leaving a
+  sooner. A dip that lands while a segment is downloading counts once the
+  buffer is low: the rate that download achieves so far (not only finished
+  downloads) feeds the decision, and a down-switch abandons the slow
+  download to fetch that segment at the lower rung. Leaving a
   rung the decoder cannot keep up with, or one the profile no longer allows,
   still splices at the next segment boundary, and so does
   `change_video_track_soft` (test hook).

@@ -96,4 +96,18 @@ impl Segment {
         let bytes = http.get_range(url, kind, self.start, self.end).await?;
         Ok((bytes, started.elapsed()))
     }
+
+    /// [`download_bytes`](Self::download_bytes) keeping `received` at the
+    /// bytes in so far (see `HttpClient::get_range_with_progress`).
+    pub async fn download_bytes_with_progress(
+        &self,
+        http: &HttpClient,
+        kind: RequestKind,
+        received: &std::sync::atomic::AtomicU64,
+    ) -> Result<(bytes::Bytes, Duration), Box<dyn Error + Send + Sync>> {
+        let url = format!("{}{}", self.base_url, self.file_url);
+        let started = crate::rt::Instant::now();
+        let bytes = http.get_range_with_progress(url, kind, self.start, self.end, received).await?;
+        Ok((bytes, started.elapsed()))
+    }
 }

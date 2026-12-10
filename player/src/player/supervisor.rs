@@ -117,9 +117,14 @@ const MAX_BOUNDARY_WAIT: Duration = Duration::from_secs(15);
 /// the screen. Tearing down there would drop its codec, and on the direct
 /// path the frames with it, so the swap waits for the picture for as long as
 /// it moves. The frames still in the codec may never come out without more
-/// input, so a picture standing still this long ends the wait (as does a
-/// pause).
-const TAIL_STALL: Duration = Duration::from_millis(500);
+/// input, so a picture standing still this long ends the wait, as does a
+/// pause. Short: the position watched runs on the audio clock and stands
+/// still only once the sync loop has starved (300 ms), so this comes on top
+/// of that. A kept decoder skips the wait altogether (see the loop).
+const TAIL_STALL: Duration = Duration::from_millis(120);
+
+/// How often the boundary wait looks at the picture once OLD has ended.
+const TAIL_POLL: Duration = Duration::from_millis(30);
 
 /// Download throughput the ABR estimator is currently seeing, in BYTES/s.
 fn measured_download_bytes_per_sec(stats: &StatsState) -> f64 {
@@ -138,6 +143,8 @@ struct SwitchPlanInput<'a> {
     pos: Duration,
     /// End of OLD's downloaded media, absolute ms; 0 = unknown.
     downloaded_to_ms: i64,
+    /// OLD is downloading the segment that starts there.
+    old_downloading: bool,
     at_buffer_end: bool,
     keep_ahead_ms: Option<u64>,
     /// NEW has the higher bitrate.
@@ -176,6 +183,10 @@ enum SwitchStart {
 ///   (the decode side cuts OLD at the boundary either way). With
 ///   [`SoftSwitch::keep_ahead_ms`] the splice comes earlier: the first
 ///   segment starting at or after that far ahead of the picture.
+/// - The segment OLD is downloading at the end of its buffer is abandoned
+///   by a down-switch (the download task stops at the soft end: on a link
+///   that just collapsed it is the slow one) but finished by an up-switch,
+///   which then starts after it: on a good link it is nearly in.
 /// - Moving up, a boundary too close to have NEW downloaded and decrypted by
 ///   then (a 14 Mbps segment is ~1.5 MB of download plus ~0.7 s of CENC
 ///   decrypt on a TV SoC; arriving unprepared drops ~10 frames) moves the
@@ -191,6 +202,7 @@ fn plan_switch_start(input: &SwitchPlanInput) -> SwitchStart {
     }
     if input.at_buffer_end {
         let mut frontier_ms = input.downloaded_to_ms;
+        let mut kept_short = false;
         if let Some(keep) = input.keep_ahead_ms {
             let keep_at = input.pos + Duration::from_millis(keep);
             let idx = find_segment_index(segs, keep_at);
@@ -199,7 +211,9 @@ fn plan_switch_start(input: &SwitchPlanInput) -> SwitchStart {
                 _ => idx,
             };
             if let Some(s) = segs.get(idx) {
-                frontier_ms = frontier_ms.min(s.start_time().as_millis() as i64);
+                let at = s.start_time().as_millis() as i64;
+                kept_short = at < frontier_ms;
+                frontier_ms = frontier_ms.min(at);
             }
         }
         let content_end_ms = segs.last().map_or(0, |s| s.end_time().as_millis() as i64);
@@ -208,6 +222,9 @@ fn plan_switch_start(input: &SwitchPlanInput) -> SwitchStart {
         }
         if frontier_ms > 0 {
             start = start.max(find_segment_index(segs, Duration::from_millis(frontier_ms as u64)));
+            if input.moving_up && input.old_downloading && !kept_short && start + 1 < segs.len() {
+                start += 1;
+            }
         }
     }
     let mut deferred = None;
@@ -582,6 +599,7 @@ pub(super) async fn video_supervisor(
             segments: &new_repr.segments,
             pos,
             downloaded_to_ms: stats.last_decoded_pts_ms.load(Ordering::Relaxed),
+            old_downloading: stats.video_download_in_flight.lock().unwrap().is_some(),
             at_buffer_end,
             keep_ahead_ms,
             moving_up: new_repr.bandwidth > current_repr.bandwidth,
@@ -934,6 +952,18 @@ pub(super) async fn video_supervisor(
             if rendered_abs + BOUNDARY_LEAD_MS >= boundary_ms {
                 break;
             }
+            if old_done && handoff.is_parked() {
+                // OLD's decoder is kept for NEW: what it delivered stays
+                // valid and nothing more will come out of it (its last
+                // frames before the boundary wait inside the codec for
+                // input that never comes). Waiting for the picture would
+                // only let the sync loop starve into buffering.
+                log::info!(
+                    "[abr] OLD ended {}ms before the boundary with its decoder kept; switching",
+                    boundary_ms.saturating_sub(rendered_abs)
+                );
+                break;
+            }
             if old_done {
                 if rendered_abs != tail_pos {
                     tail_pos = rendered_abs;
@@ -952,7 +982,7 @@ pub(super) async fn video_supervisor(
             }
             let remaining = boundary_ms - (rendered_abs + BOUNDARY_LEAD_MS);
             tokio::select! {
-                _ = crate::rt::sleep(Duration::from_millis(remaining.min(120))) => {}
+                _ = crate::rt::sleep(if old_done { TAIL_POLL } else { Duration::from_millis(remaining.min(120)) }) => {}
                 _ = stop.notified() => {
                     signal_stop(&new_flag, &new_stop);
                     // Unblock a warm NEW decode parked on its full gate so it
@@ -1296,6 +1326,7 @@ mod switch_plan_tests {
             segments,
             pos: Duration::from_secs_f64(pos_s),
             downloaded_to_ms: 0,
+            old_downloading: false,
             at_buffer_end: false,
             keep_ahead_ms: None,
             moving_up: false,
@@ -1326,6 +1357,18 @@ mod switch_plan_tests {
         // Unknown gauge: the next boundary.
         let i = SwitchPlanInput { at_buffer_end: true, ..input(&s, 9.5) };
         assert_eq!(plan_switch_start(&i), at(3));
+        // An up-switch lets OLD finish the segment it is downloading.
+        let i = SwitchPlanInput {
+            at_buffer_end: true,
+            downloaded_to_ms: 40_000,
+            old_downloading: true,
+            moving_up: true,
+            ..input(&s, 9.5)
+        };
+        assert_eq!(plan_switch_start(&i), at(11));
+        // A down-switch takes over that very segment (and abandons it).
+        let i = SwitchPlanInput { moving_up: false, ..i };
+        assert_eq!(plan_switch_start(&i), at(10));
         // Everything downloaded: nothing to switch.
         let i = SwitchPlanInput { at_buffer_end: true, downloaded_to_ms: 120_000, ..input(&s, 100.0) };
         assert_eq!(plan_switch_start(&i), SwitchStart::RestIsBuffered);

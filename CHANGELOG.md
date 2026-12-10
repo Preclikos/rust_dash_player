@@ -22,6 +22,13 @@ pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
   When the link is back after a dip and carries the better quality with the
   usual margin, the switch keeps 20 s of the buffer and fetches the rest
   again at the new quality, so it shows ~20 s sooner, at no extra stall.
+  A link that collapses while a segment downloads is seen at once: with the
+  buffer low, the rate of the download in flight counts (segment downloads
+  report progress), and the down-switch abandons that download. On a
+  Google TV Streamer at 6 → 1.2 Mb/s this was a stall with the rung
+  unchanged; now a seamless down-switch. The frames decoded just before a
+  switch that keeps the hardware decoder now reach the screen instead of
+  being dropped, which showed as a ~0.2 s buffering at such switches.
 - Conformance harness: `--abr <safety_factor>` runs the ABR engine, and
   `scripts/conformance/rangesrv.py --shape HI:LO:PERIOD` throttles the test
   server like a link alternating between two rates.

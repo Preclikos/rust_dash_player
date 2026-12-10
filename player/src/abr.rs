@@ -317,6 +317,38 @@ pub(crate) fn buffer_carries_rung(current_bps: u64, estimate_bps: u64, ahead_ms:
     ahead_ms as f64 / (1.0 - r) >= DOWN_HOLD_HORIZON_MS as f64
 }
 
+/// The rate of a download still in flight: `received` bytes in `elapsed`.
+/// `None` for the first second (a fresh request is mostly round trip).
+pub(crate) fn inflight_rate_bps(received: u64, elapsed: Duration) -> Option<u64> {
+    (elapsed >= Duration::from_secs(1)).then(|| (received as f64 * 8.0 / elapsed.as_secs_f64()) as u64)
+}
+
+/// The estimate a decision uses: the EWMA, or — while the buffer is below
+/// the down floor — the rate of the video download in flight when that is
+/// lower.
+///
+/// The EWMA learns only from finished downloads, so a link that collapses
+/// mid-segment is invisible until that segment is in: 16 s for a 6 s 720p
+/// segment at 1.2 Mb/s, while the buffer runs dry and the rung stays (seen
+/// on a Google TV Streamer). The rate so far says it at once. Only when the
+/// buffer is low: above the floor a slow segment is the buffer's to carry,
+/// and acting on every slow stretch adds switches (network simulation,
+/// `fast wobble`). hls.js checks the same in its abandon rules.
+pub(crate) fn effective_estimate(
+    estimate_bps: u64,
+    in_flight: Option<(u64, Duration)>,
+    ahead_ms: i64,
+    target_ms: i64,
+) -> u64 {
+    if ahead_ms >= down_floor_ms(target_ms) {
+        return estimate_bps;
+    }
+    match in_flight.and_then(|(received, elapsed)| inflight_rate_bps(received, elapsed)) {
+        Some(rate) => rate.min(estimate_bps),
+        None => estimate_bps,
+    }
+}
+
 /// Least buffer an up-switch keeps when it splices early (see
 /// [`upswitch_keep_ms`]).
 pub(crate) const UP_KEEP_MS: i64 = 20_000;
@@ -796,6 +828,19 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_download_in_flight_counts_once_the_buffer_is_low() {
+        let slow = Some((1_200_000, Duration::from_secs(8))); // 1.2 Mb/s
+        // Buffer above the floor (7.5 s of a 30 s target): the estimate.
+        assert_eq!(effective_estimate(5_800_000, slow, 9_000, 30_000), 5_800_000);
+        // Below it: the download's own rate.
+        assert_eq!(effective_estimate(5_800_000, slow, 5_000, 30_000), 1_200_000);
+        // A fast one never raises the estimate.
+        assert_eq!(effective_estimate(1_000_000, slow, 5_000, 30_000), 1_000_000);
+        // The first second is mostly the round trip.
+        assert_eq!(effective_estimate(5_800_000, Some((100, Duration::from_millis(900))), 5_000, 30_000), 5_800_000);
+    }
+
+    #[test]
     fn up_keeps_the_whole_buffer_unless_the_gain_is_worth_it() {
         // 28 s ahead, 4 s segments, 14 Mbps rung on a 30 Mbps estimate:
         // keep UP_KEEP_MS, re-fetch the rest at the better rung.
@@ -826,11 +871,15 @@ mod tests {
         /// With `keep_buffer`, an up-switch may splice earlier (`upswitch_keep`):
         /// (least kept ms, estimate / rung ratio required).
         up_keep: Option<(i64, f64)>,
+        /// The rate of the download in flight counts when the buffer is
+        /// low (`effective_estimate`), and a down-switch abandons OLD's
+        /// segment in flight (an up-switch lets it finish).
+        inflight: bool,
     }
-    const OLD: Ctrl = Ctrl { old: true, keep_buffer: false, up_keep: None };
+    const OLD: Ctrl = Ctrl { old: true, keep_buffer: false, up_keep: None, inflight: false };
     /// What ships: new rules, switches at the end of the buffer, an
     /// up-switch with a comfortable margin earlier.
-    const NEW: Ctrl = Ctrl { old: false, keep_buffer: true, up_keep: Some((UP_KEEP_MS, UP_KEEP_RATIO)) };
+    const NEW: Ctrl = Ctrl { old: false, keep_buffer: true, up_keep: Some((UP_KEEP_MS, UP_KEEP_RATIO)), inflight: true };
 
     #[derive(Debug, Default)]
     struct SimResult {
@@ -940,6 +989,15 @@ mod tests {
                 next_tick += 1.0;
                 let ahead_ms = ((frontier - play) * 1000.0) as i64;
                 let since = last_switch.map(|s| Duration::from_secs_f64(t - s));
+                // What a download still in flight says about the link.
+                let est_eff = if ctrl.inflight {
+                    let in_flight = dl.map(|(_, left, started, total)| {
+                        ((total - left.max(0.0)) as u64, Duration::from_secs_f64(t - started))
+                    });
+                    effective_estimate(est.estimate(), in_flight, ahead_ms, (TARGET * 1000.0) as i64)
+                } else {
+                    est.estimate()
+                };
                 let switch_to = if total_bytes < 128_000 {
                     None
                 } else {
@@ -949,7 +1007,7 @@ mod tests {
                                 bandwidths_bps: &ladder,
                                 current: Some(cur),
                                 current_bps: ladder[cur],
-                                estimate_bps: est.estimate(),
+                                estimate_bps: est_eff,
                                 safety_factor: 1.43,
                                 buffer_ahead_ms: ahead_ms,
                                 buffer_target_ms: (TARGET * 1000.0) as i64,
@@ -979,7 +1037,7 @@ mod tests {
                     last_dir_up = Some(up);
                     res.switches += 1;
                     let est_now = match ctrl {
-                        _ if !ctrl.old => est.estimate(),
+                        _ if !ctrl.old => est_eff,
                         _ => old_ewma,
                     };
                     // Discard everything past the next boundary; an
@@ -1022,7 +1080,9 @@ mod tests {
                         let (_, rung) = buf.pop_back().unwrap();
                         res.wasted_mb += ladder[rung] as f64 * SEG / 8e6;
                     }
-                    if boundary < frontier {
+                    // The supervisor's soft end at or below the segment
+                    // in flight abandons it (download_task).
+                    if boundary < frontier || (ctrl.inflight && !up && boundary >= frontier) {
                         if let Some((_, left, _, total)) = dl.take() {
                             res.wasted_mb += (total - left.max(0.0)) / 1e6;
                         }
@@ -1063,9 +1123,17 @@ mod tests {
 
     const SEEDS: u64 = 20;
 
+    /// The variants of `compare` the assertions look at.
+    struct Compared {
+        old: Totals,
+        new: Totals,
+        all_at_end: Totals,
+        no_inflight: Totals,
+    }
+
     /// Every variant over `SEEDS` noise seeds of one scenario; returns the
     /// totals of the old controller and of the shipped one.
-    fn compare(name: &str, scenario: &dyn Fn(u64) -> Box<dyn Fn(f64) -> f64>, secs: f64) -> (Totals, Totals, Totals) {
+    fn compare(name: &str, scenario: &dyn Fn(u64) -> Box<dyn Fn(f64) -> f64>, secs: f64) -> Compared {
         let variants = [
             ("old", OLD),
             ("new", NEW),
@@ -1074,6 +1142,8 @@ mod tests {
             ("new rules, old splice", Ctrl { keep_buffer: false, ..NEW }),
             // Every switch at the end of the buffer, up-switches too.
             ("all at buffer end", Ctrl { up_keep: None, ..NEW }),
+            // Decisions on finished downloads only.
+            ("no in-flight rate", Ctrl { inflight: false, ..NEW }),
         ];
         let verbose = std::env::var("ABR_SIM_LOG").is_ok();
         let mut out = Vec::new();
@@ -1102,10 +1172,10 @@ mod tests {
             );
             out.push(tot);
         }
-        // old, new, (new rules, old splice), all at buffer end
         let mut it = out.into_iter();
         let (old, new) = (it.next().unwrap(), it.next().unwrap());
-        (old, new, it.nth(1).unwrap())
+        let _old_splice = it.next().unwrap();
+        Compared { old, new, all_at_end: it.next().unwrap(), no_inflight: it.next().unwrap() }
     }
 
     fn noise(seed: u64, lo: f64, hi: f64) -> Vec<f64> {
@@ -1154,6 +1224,18 @@ mod tests {
         Box::new(move |t: f64| (if (120.0..180.0).contains(&t) { 3e6 } else { 20e6 }) * n[(t * 2.0) as usize % n.len()])
     }
 
+    /// A link swinging hard, 8 and 2.5 Mbps for 20 s each (±10 %): the dip
+    /// is below the rung the good phase reaches, and a segment started in
+    /// the good phase lands deep in the dip.
+    fn deep_swings(seed: u64) -> Box<dyn Fn(f64) -> f64> {
+        let n = noise(seed, 0.9, 1.1);
+        let phase = seed as f64 * 3.1;
+        Box::new(move |t: f64| {
+            let good = ((t + phase) / 20.0) as u64 % 2 == 0;
+            (if good { 8e6 } else { 2.5e6 }) * n[(t * 2.0) as usize % n.len()]
+        })
+    }
+
     /// A fat link with ±10 % noise.
     fn steady(seed: u64) -> Box<dyn Fn(f64) -> f64> {
         let n = noise(seed, 0.9, 1.1);
@@ -1162,23 +1244,24 @@ mod tests {
 
     // The figures each scenario printed when this landed (20 seeds, totals):
     //
-    //                 switches     stall        mean Mb/s   discarded
-    //                 old   new    old    new   old   new   old     new
-    // slow swings     602    51    110 s   16 s  6.97  7.91  11.1 GB   88 MB
-    // random walk     100   118    124 s   24 s  2.63  3.69   842 MB  227 MB
-    // fast wobble      14    33     34 s   34 s  5.00  5.38    38 MB   43 MB
-    // drop            97   100    209 s  1.4 s  7.42  6.97   705 MB  279 MB
-    // steady           20    20      0      0  13.64 13.64     0     0
+    //                 switches     stall         mean Mb/s   discarded
+    //                 old   new    old     new   old   new   old      new
+    // slow swings     602    51    110 s   16 s  6.97  7.88  11.1 GB  131 MB
+    // random walk     100   118    124 s   23 s  2.63  3.64   842 MB  319 MB
+    // fast wobble      14    39     34 s   34 s  5.00  5.33    38 MB   74 MB
+    // drop             97   100    209 s  1.4 s  7.42  6.90   705 MB  302 MB
+    // deep swings      30    44    152 s   78 s  3.03  3.06    42 MB   36 MB
+    // steady           20    20      0      0  13.64 13.64     0      0
     //
-    // "new" discards only on an early up-splice (`upswitch_keep_ms`); with
-    // every switch at the end of the buffer the means are 7.89 / 3.60 /
-    // 5.36 / 6.69 at no discard and the same stalls. The price left is in
+    // "new" discards on an early up-splice (`upswitch_keep_ms`) and when a
+    // down-switch abandons the segment in flight. Without the in-flight rate
+    // (`effective_estimate`) deep swings stall 128 s. The price left is in
     // "drop": the estimate climbs back slower than the old one, so the
     // better rung comes later after a dip.
 
     #[test]
     fn sim_slow_swings() {
-        let (old, new, _) = compare("slow swings", &slow_swings, 900.0);
+        let Compared { old, new, .. } = compare("slow swings", &slow_swings, 900.0);
         assert!(new.switches * 4 <= old.switches, "old {} vs new {} switches", old.switches, new.switches);
         assert!(new.stall_s * 3.0 <= old.stall_s, "old {:.1} vs new {:.1} s stalled", old.stall_s, new.stall_s);
         assert!(new.wasted_mb * 20.0 <= old.wasted_mb, "old {:.0} vs new {:.0} MB discarded", old.wasted_mb, new.wasted_mb);
@@ -1186,21 +1269,21 @@ mod tests {
 
     #[test]
     fn sim_random_walk() {
-        let (old, new, _) = compare("random walk", &random_walk, 900.0);
+        let Compared { old, new, .. } = compare("random walk", &random_walk, 900.0);
         assert!(new.stall_s * 2.0 <= old.stall_s, "old {:.1} vs new {:.1} s stalled", old.stall_s, new.stall_s);
         assert!(new.mean_mbps >= old.mean_mbps);
     }
 
     #[test]
     fn sim_fast_wobble() {
-        let (old, new, _) = compare("fast wobble", &fast_wobble, 600.0);
+        let Compared { old, new, .. } = compare("fast wobble", &fast_wobble, 600.0);
         assert!(new.stall_s <= old.stall_s);
         assert!(new.mean_mbps >= old.mean_mbps);
     }
 
     #[test]
     fn sim_drop_and_recovery() {
-        let (old, new, all_at_end) = compare("drop", &drop_and_recovery, 400.0);
+        let Compared { old, new, all_at_end, .. } = compare("drop", &drop_and_recovery, 400.0);
         assert!(new.stall_s * 10.0 <= old.stall_s, "old {:.1} vs new {:.1} s stalled", old.stall_s, new.stall_s);
         // The early up-splice: the better rung sooner after the dip, at no
         // extra stall.
@@ -1209,8 +1292,22 @@ mod tests {
     }
 
     #[test]
+    fn sim_deep_swings() {
+        let Compared { old, new, no_inflight, .. } = compare("deep swings", &deep_swings, 900.0);
+        assert!(new.stall_s * 1.5 <= old.stall_s, "old {:.1} vs new {:.1} s stalled", old.stall_s, new.stall_s);
+        // The rate of the download in flight is what catches a dip that
+        // lands mid-segment.
+        assert!(
+            new.stall_s * 1.4 <= no_inflight.stall_s,
+            "without it {:.1} vs new {:.1} s stalled",
+            no_inflight.stall_s,
+            new.stall_s
+        );
+    }
+
+    #[test]
     fn sim_steady_link_reaches_the_top() {
-        let (old, new, _) = compare("steady", &steady, 300.0);
+        let Compared { old, new, .. } = compare("steady", &steady, 300.0);
         assert_eq!(new.stall_s, 0.0);
         assert!(new.mean_mbps >= old.mean_mbps * 0.98);
     }

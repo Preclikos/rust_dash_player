@@ -13,6 +13,9 @@
 //!      into the player crate.
 
 use std::error::Error;
+use std::sync::atomic::AtomicU64;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -279,7 +282,7 @@ impl HttpClient {
     }
 
     pub async fn get(&self, url: String, kind: RequestKind) -> Result<Bytes, BoxError> {
-        self.dispatch(url, kind, None, None).await
+        self.dispatch(url, kind, None, None, None).await
     }
 
     /// HTTP byte range request, e.g. `bytes=START-END` for an MP4 sidx slice.
@@ -291,7 +294,23 @@ impl HttpClient {
         end: u64,
     ) -> Result<Bytes, BoxError> {
         let range = format!("bytes={}-{}", start, end);
-        self.dispatch(url, kind, None, Some(range)).await
+        self.dispatch(url, kind, None, Some(range), None).await
+    }
+
+    /// [`get_range`](Self::get_range) that keeps `received` at the number of
+    /// body bytes in so far, for a caller that watches a slow download (the
+    /// ABR engine; see `abr::inflight_rate_bps`). Reset to 0 on each retry.
+    /// The browser build reads the body in one piece and leaves it at 0.
+    pub async fn get_range_with_progress(
+        &self,
+        url: String,
+        kind: RequestKind,
+        start: u64,
+        end: u64,
+        received: &AtomicU64,
+    ) -> Result<Bytes, BoxError> {
+        let range = format!("bytes={}-{}", start, end);
+        self.dispatch(url, kind, None, Some(range), Some(received)).await
     }
 
     pub async fn get_text(
@@ -299,7 +318,7 @@ impl HttpClient {
         url: String,
         kind: RequestKind,
     ) -> Result<String, BoxError> {
-        let bytes = self.dispatch(url, kind, None, None).await?;
+        let bytes = self.dispatch(url, kind, None, None, None).await?;
         String::from_utf8(bytes.to_vec())
             .map_err(|e| -> BoxError { format!("response not utf-8: {}", e).into() })
     }
@@ -316,6 +335,7 @@ impl HttpClient {
             kind,
             Some((Method::POST, body, content_type.to_string())),
             None,
+            None,
         )
         .await
     }
@@ -328,6 +348,7 @@ impl HttpClient {
         kind: RequestKind,
         post_body: Option<(Method, Bytes, String)>,
         range: Option<String>,
+        received: Option<&AtomicU64>,
     ) -> Result<Bytes, BoxError> {
         let interceptor = self.interceptor.load_full();
         let timeout = **self.callback_timeout.load();
@@ -343,7 +364,7 @@ impl HttpClient {
 
         for attempt in 0..policy.max_attempts {
             let outcome = self
-                .send_one(&prep, &post_body, range.as_deref(), kind)
+                .send_one(&prep, &post_body, range.as_deref(), kind, received)
                 .await;
             match outcome {
                 Attempt::Ok(b) => return Ok(b),
@@ -368,6 +389,7 @@ impl HttpClient {
         post_body: &Option<(Method, Bytes, String)>,
         range: Option<&str>,
         kind: RequestKind,
+        received: Option<&AtomicU64>,
     ) -> Attempt {
         // Method precedence: interceptor override → caller-provided POST →
         // GET default.
@@ -395,7 +417,7 @@ impl HttpClient {
             req = req.body(b.clone());
         }
 
-        match self.execute(req, kind).await {
+        match self.execute(req, kind, received).await {
             Ok((status, body)) => {
                 if status.is_success() {
                     match body {
@@ -445,6 +467,7 @@ impl HttpClient {
         &self,
         req: reqwest::RequestBuilder,
         kind: RequestKind,
+        received: Option<&AtomicU64>,
     ) -> reqwest::Result<(StatusCode, reqwest::Result<Bytes>)> {
         #[cfg(not(target_arch = "wasm32"))]
         if matches!(kind, RequestKind::Manifest | RequestKind::License) {
@@ -458,8 +481,26 @@ impl HttpClient {
         if !status.is_success() {
             return Ok((status, Ok(Bytes::new())));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(received) = received {
+            return Ok((status, read_counting(resp, received).await));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = received;
         Ok((status, resp.bytes().await))
     }
+}
+
+/// The body chunk by chunk, keeping `received` at the bytes in so far.
+#[cfg(not(target_arch = "wasm32"))]
+async fn read_counting(mut resp: reqwest::Response, received: &AtomicU64) -> reqwest::Result<Bytes> {
+    received.store(0, Ordering::Relaxed);
+    let mut body = bytes::BytesMut::with_capacity(resp.content_length().unwrap_or(0) as usize);
+    while let Some(chunk) = resp.chunk().await? {
+        body.extend_from_slice(&chunk);
+        received.store(body.len() as u64, Ordering::Relaxed);
+    }
+    Ok(body.freeze())
 }
 
 /// Byte count of a closed `bytes=a-b` Range header (`None` for open or
