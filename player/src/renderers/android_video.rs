@@ -249,6 +249,9 @@ impl CpuOverlay {
             (0, 0)
         } else {
             let win = w.ptr as *mut ndk_sys::ANativeWindow;
+            // SAFETY: `w.ptr != 0` here: it is the host's ANativeWindow, which the host keeps
+            // acquired until it detaches it through `set_window`, and that takes the mutex `w`
+            // guards.
             unsafe { (ndk_sys::ANativeWindow_getWidth(win), ndk_sys::ANativeWindow_getHeight(win)) }
         };
         format!("cpu overlay (no GPU)  window {ww}x{wh}")
@@ -270,10 +273,14 @@ impl CpuOverlay {
         w.drawn = None;
         if window != 0 {
             let win = window as *mut ndk_sys::ANativeWindow;
+            // SAFETY: `window` is non-zero, the host's acquired ANativeWindow; it stays valid until
+            // the next `set_window`, which the `w` guard serialises.
             let st = unsafe { ndk_sys::ANativeWindow_setBuffersGeometry(win, 0, 0, RGBA_8888) };
             log::info!(
                 "[renderer] cpu overlay window attached ({}x{}, geometry={})",
+                // SAFETY: same window as above, valid under the `w` guard.
                 unsafe { ndk_sys::ANativeWindow_getWidth(win) },
+                // SAFETY: same window as above, valid under the `w` guard.
                 unsafe { ndk_sys::ANativeWindow_getHeight(win) },
                 st
             );
@@ -295,6 +302,8 @@ impl CpuOverlay {
             return;
         }
         let win = w.ptr as *mut ndk_sys::ANativeWindow;
+        // SAFETY: `w.ptr != 0` checked above; the window stays valid while the `w` guard is held
+        // (`set_window` takes the same mutex).
         let (ww, wh) = unsafe { (ndk_sys::ANativeWindow_getWidth(win), ndk_sys::ANativeWindow_getHeight(win)) };
         if ww <= 0 || wh <= 0 {
             return;
@@ -336,6 +345,8 @@ impl CpuOverlay {
         }
         .clamp(ww, wh);
 
+        // SAFETY: ANativeWindow_Buffer is a plain C struct of integers and a pointer; all-zero is a
+        // valid value.
         let mut buf: ndk_sys::ANativeWindow_Buffer = unsafe { std::mem::zeroed() };
         let mut bounds = ndk_sys::ARect {
             left: dirty.left,
@@ -343,6 +354,8 @@ impl CpuOverlay {
             right: dirty.right,
             bottom: dirty.bottom,
         };
+        // SAFETY: `win` is valid under the `w` guard; `buf` and `bounds` are live locals the call
+        // may write to.
         let st = unsafe { ndk_sys::ANativeWindow_lock(win, &mut buf, &mut bounds) };
         if st != 0 || buf.bits.is_null() {
             w.lock_failures += 1;
@@ -355,6 +368,8 @@ impl CpuOverlay {
         }
         if buf.format != RGBA_8888 {
             log::warn!("[renderer] cpu overlay: window format {} is not RGBA_8888; subtitles off", buf.format);
+            // SAFETY: the lock above succeeded (`st == 0`) on this same window, so this releases
+            // it.
             unsafe { ndk_sys::ANativeWindow_unlockAndPost(win) };
             w.shown_gen = gen;
             return;
@@ -369,6 +384,9 @@ impl CpuOverlay {
         }
         .clamp(buf.width, buf.height);
         let stride = buf.stride.max(buf.width) as usize * 4;
+        // SAFETY: the lock succeeded with non-null `bits`: it points at `stride * height` bytes of
+        // RGBA_8888 owned by the locked buffer, nothing else aliases it, and `pixels` is last used
+        // before the unlockAndPost below.
         let pixels = unsafe {
             std::slice::from_raw_parts_mut(buf.bits as *mut u8, stride * buf.height.max(0) as usize)
         };
@@ -379,6 +397,7 @@ impl CpuOverlay {
         if let Some((b, r)) = &placed {
             blit(pixels, stride, buf.width, buf.height, b, *r);
         }
+        // SAFETY: releases the lock taken at ANativeWindow_lock above; `pixels` is no longer used.
         unsafe { ndk_sys::ANativeWindow_unlockAndPost(win) };
         w.drawn = placed.map(|(_, r)| r.clamp(ww, wh));
         w.shown_gen = gen;

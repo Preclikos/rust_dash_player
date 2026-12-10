@@ -50,9 +50,13 @@ pub struct DirectX11Fence {
     event: HANDLE,
     fence_value: std::sync::atomic::AtomicU64,
 }
+// SAFETY: the ID3D11Fence is a free-threaded D3D11 object and `event` is a process-wide kernel
+// HANDLE; neither is tied to the creating thread.
 unsafe impl Send for DirectX11Fence {}
 impl DirectX11Fence {
     pub fn new(device: &ID3D11Device) -> windows::core::Result<Self> {
+        // SAFETY: COM / Win32 calls on the live `device` and on locals created here; out-params are
+        // live locals.
         unsafe {
             let device = device.cast::<ID3D11Device5>()?;
             let mut fence: Option<ID3D11Fence> = None;
@@ -74,12 +78,15 @@ impl DirectX11Fence {
     /// NT handle to this fence (D3D12-fence compatible), e.g. to import it
     /// into Vulkan as a timeline semaphore. The caller closes it.
     pub fn shared_handle(&self) -> windows::core::Result<HANDLE> {
+        // SAFETY: `self.fence` is a live COM object; the NT handle returned is owned by the caller.
         unsafe { self.fence.CreateSharedHandle(None, GENERIC_ALL.0, windows::core::PCWSTR::null()) }
     }
 
     /// This fence as a D3D12 fence on `device`, for [`Self::signal`] +
     /// `ID3D12CommandQueue::Wait`.
     pub fn open_on_d3d12(&self, device: &Direct3D12::ID3D12Device) -> windows::core::Result<Direct3D12::ID3D12Fence> {
+        // SAFETY: `self.fence` and `device` are live COM objects; the temporary NT handle is closed
+        // here after it is opened, and `fence` is a live out-param.
         unsafe {
             let handle = self.fence.CreateSharedHandle(None, GENERIC_ALL.0, windows::core::PCWSTR::null())?;
             let mut fence = None::<Direct3D12::ID3D12Fence>;
@@ -98,6 +105,8 @@ impl DirectX11Fence {
             .fence_value
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
+        // SAFETY: `context4` and `self.fence` are live COM objects; callers serialise use of the
+        // shared immediate context with `with_lock`.
         unsafe {
             context4.Signal(&self.fence, v)?;
             // A queued Signal the driver never submits would leave the D3D12
@@ -113,6 +122,8 @@ impl DirectX11Fence {
             .fence_value
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
+        // SAFETY: `context`, `self.fence` and `self.event` are live (the event is closed only in
+        // Drop); the immediate context is serialised by the caller's `with_lock`.
         unsafe {
             context.Signal(&self.fence, v)?;
             self.fence.SetEventOnCompletion(v, self.event)?;
@@ -128,6 +139,8 @@ impl DirectX11Fence {
 }
 impl Drop for DirectX11Fence {
     fn drop(&mut self) {
+        // SAFETY: `self.event` was created in `new`, is owned by this fence and is closed only
+        // here.
         unsafe {
             let _ = CloseHandle(self.event);
         }
@@ -159,6 +172,9 @@ impl DirectX11SharedTexture {
         height: u32,
         region: Option<u32>,
     ) -> windows::core::Result<u64> {
+        // SAFETY: all COM objects are live for the call; the immediate context is used under the
+        // caller's `with_lock`, and the keyed mutex brackets the copy so the shared texture is not
+        // accessed concurrently.
         unsafe {
             let mutex = self.intermediate_texture.cast::<IDXGIKeyedMutex>()?;
             mutex.AcquireSync(0, 500)?;
@@ -171,6 +187,8 @@ impl DirectX11SharedTexture {
 
     fn copy(&self, context: &ID3D11DeviceContext, texture: &ID3D11Texture2D, width: u32, height: u32, region: Option<u32>) {
         let crop = D3D11_BOX { left: 0, top: 0, front: 0, right: width, bottom: height, back: 1 };
+        // SAFETY: `context`, `self.intermediate_texture` and `texture` are live COM objects, `crop`
+        // a live local; the immediate context is serialised by the caller's `with_lock`.
         unsafe {
             match region {
                 Some(region) => context.CopySubresourceRegion(&self.intermediate_texture, 0, 0, 0, 0, texture, region, Some(&crop)),
@@ -191,6 +209,8 @@ impl DirectX11SharedTexture {
         height: u32,
         region: Option<u32>,
     ) -> windows::core::Result<()> {
+        // SAFETY: same invariants as `signalled_copy_from`: live COM objects, immediate context
+        // under the caller's `with_lock`, keyed mutex around the copy.
         unsafe {
             if let Ok(mutex) = self.intermediate_texture.cast::<IDXGIKeyedMutex>() {
                 let crop = D3D11_BOX {
@@ -250,6 +270,8 @@ pub fn get_shared_texture_d3d11(
     width: u32,
     height: u32,
 ) -> Result<(HANDLE, DirectX11SharedTexture), Box<dyn std::error::Error>> {
+    // SAFETY: D3D11 calls on the live `device` and `texture` references; descriptors and out-params
+    // are locals.
     unsafe {
         // No shared handle and not possible to create one.
         // We need to create a new texture and use texture copy from our original one.
@@ -351,6 +373,7 @@ fn drr_name(code: u32) -> &'static str {
 /// Query the D3D11 device for a removed/hung/reset reason and log it.
 /// Returns whether the device is in a removed state.
 fn log_d3d11_device_removed_reason(device: &ID3D11Device) -> bool {
+    // SAFETY: `device` is a live reference; GetDeviceRemovedReason has no other preconditions.
     unsafe {
         match device.GetDeviceRemovedReason() {
             Ok(()) => false,
@@ -370,6 +393,8 @@ fn log_d3d11_device_removed_reason(device: &ID3D11Device) -> bool {
 /// LUID of the GPU wgpu renders on (DX12 backend), packed as
 /// `(HighPart << 32) | LowPart`; `None` on another backend.
 pub fn dx12_adapter_luid(device: &wgpu::Device) -> Option<u64> {
+    // SAFETY: `as_hal` returns None unless the device is DX12; the guard keeps the raw device alive
+    // for the LUID query.
     unsafe {
         let hdevice = device.as_hal::<Dx12>()?;
         let luid = hdevice.raw_device().GetAdapterLuid();
@@ -388,6 +413,8 @@ pub fn render_adapter_luid(device: &wgpu::Device) -> Option<u64> {
 /// LUID of the Vulkan physical device wgpu renders on, when the driver
 /// reports one (`VkPhysicalDeviceIDProperties::deviceLUIDValid`).
 pub fn vulkan_adapter_luid(device: &wgpu::Device) -> Option<u64> {
+    // SAFETY: `as_hal` returns None unless the device is Vulkan; the guard keeps the instance and
+    // physical device alive, and `id` / `props` are live locals with a valid pNext chain.
     unsafe {
         let hdevice = device.as_hal::<Vulkan>()?;
         let instance = hdevice.shared_instance().raw_instance();
@@ -401,6 +428,8 @@ pub fn vulkan_adapter_luid(device: &wgpu::Device) -> Option<u64> {
 
 /// Same as above but for the DX12 device wgpu is holding.
 pub fn log_dx12_device_removed_reason(device: &wgpu::Device) {
+    // SAFETY: `as_hal` returns None unless the device is DX12; the guard keeps the raw device alive
+    // for the call.
     unsafe {
         let Some(hdevice) = device.as_hal::<Dx12>() else {
             return;
@@ -450,6 +479,8 @@ struct VulkanImportPool {
 }
 
 // COM pointers / Vulkan handles used only under the pool mutex.
+// SAFETY: the COM pointers and Vulkan handles are used only while holding the VULKAN_IMPORT_POOL
+// mutex, and D3D11 and Vulkan device objects are not thread-affine.
 unsafe impl Send for VulkanImportPool {}
 
 impl Drop for VulkanImportPool {
@@ -459,6 +490,9 @@ impl Drop for VulkanImportPool {
         let slots: Vec<(vk::DeviceMemory, Option<vk::Semaphore>)> =
             self.slots.drain(..).map(|s| (s.memory, s.semaphore)).collect();
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        // SAFETY: the Vulkan device is alive (`self.device`); the GPU was drained by `poll` above,
+        // so no frame still uses the slot memory or semaphores, and each is destroyed exactly once
+        // (drained out of `slots`).
         unsafe {
             if let Some(hdevice) = self.device.as_hal::<Vulkan>() {
                 for (memory, semaphore) in slots {
@@ -480,6 +514,11 @@ static VULKAN_IMPORT_POOL: std::sync::Mutex<Option<VulkanImportPool>> = std::syn
 /// VkImage with external memory, memory type taken from the handle's own
 /// properties, dedicated allocation (required for D3D11 textures by most
 /// drivers). The handle is NOT consumed (NT handles stay with the caller).
+///
+/// # Safety
+/// `device` must be a Vulkan wgpu device with VK_KHR_external_memory_win32 enabled, and `handle` a
+/// valid NT handle of a D3D11 shared texture of `format`, `width` x `height`. The handle is not
+/// consumed.
 unsafe fn import_d3d11_shared_into_vulkan(
     device: &wgpu::Device,
     handle: HANDLE,
@@ -560,6 +599,10 @@ unsafe fn import_d3d11_shared_into_vulkan(
 /// Import a D3D11 fence (by its NT handle) as a Vulkan timeline semaphore.
 /// `None` when the driver lacks `VK_KHR_external_semaphore_win32` or rejects
 /// the handle - the caller then waits on the CPU.
+///
+/// # Safety
+/// `device` must be a Vulkan wgpu device; `fence` a live fence whose NT handle is created and
+/// closed here. A missing external-semaphore extension is detected at runtime and returns None.
 unsafe fn import_d3d11_fence_into_vulkan(device: &wgpu::Device, fence: &DirectX11Fence) -> Option<vk::Semaphore> {
     let hdevice = device.as_hal::<Vulkan>()?;
     let raw = hdevice.raw_device();
@@ -619,6 +662,10 @@ pub fn import_d3d11_texture_vulkan_pooled(
     height: u32,
     region: Option<u32>,
 ) -> Result<wgpu::Texture, Box<dyn std::error::Error>> {
+    // SAFETY: the wgpu device is alive for the call; the D3D11 objects are live references; the
+    // pool mutex is held (`guard`) for all slot use; the shared immediate context is locked by the
+    // caller (`with_lock` in video_frame.rs); the NT handle is closed after the import (imports do
+    // not consume it).
     unsafe {
         let vk_device = {
             let hdevice = device.as_hal::<Vulkan>().ok_or("wgpu backend is not Vulkan")?;
@@ -715,6 +762,8 @@ struct Dx12ImportPool {
 }
 
 // COM pointers used only under the pool mutex.
+// SAFETY: the COM pointers are used only while holding the DX12_IMPORT_POOL mutex, and D3D11 /
+// D3D12 objects are not thread-affine.
 unsafe impl Send for Dx12ImportPool {}
 
 const DX12_IMPORT_SLOTS: usize = 4;
@@ -733,6 +782,10 @@ pub fn import_d3d11_texture_pooled(
     height: u32,
     region: Option<u32>,
 ) -> Result<Direct3D12::ID3D12Resource, Box<dyn std::error::Error>> {
+    // SAFETY: the wgpu DX12 device (`hdevice`) is alive for the call; the D3D11 objects are live
+    // references; the pool mutex is held (`guard`) for all slot use; the shared immediate context
+    // is locked by the caller (`with_lock` in video_frame.rs); the NT handle is closed after
+    // OpenSharedHandle.
     unsafe {
         let hdevice = device.as_hal::<Dx12>().ok_or("wgpu backend is not DX12")?;
         let raw_device = hdevice.raw_device();
@@ -818,6 +871,9 @@ pub fn create_texture_from_dx12_resource(
     resource: Direct3D12::ID3D12Resource,
     desc: &wgpu::TextureDescriptor,
 ) -> wgpu::Texture {
+    // SAFETY: `resource` is a D3D12 resource opened on this device whose format and size match
+    // `desc` (the only caller builds `desc` from the same frame); texture_from_raw takes over the
+    // COM reference.
     unsafe {
         log::trace!(
             "[dx12_wrap] before texture_from_raw: format={:?} size={}x{}x{}",
@@ -974,6 +1030,7 @@ mod tests {
 
     /// D3D11 device on the adapter with `luid` (where the decoder would open).
     fn d3d11_on(luid: u64) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+        // SAFETY: test only: DXGI / D3D11 calls on locals.
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
             let mut i = 0;
@@ -1034,6 +1091,8 @@ mod tests {
         };
         let init = D3D11_SUBRESOURCE_DATA { pSysMem: data.as_ptr().cast(), SysMemPitch: W, SysMemSlicePitch: 0 };
         let mut tex = None;
+        // SAFETY: `init.pSysMem` points at `data`, which outlives the call and holds a full NV12
+        // frame (pitch `W`).
         unsafe { dev.CreateTexture2D(&desc, Some(&init), Some(&mut tex)).ok()? };
         tex
     }

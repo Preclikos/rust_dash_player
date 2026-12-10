@@ -210,6 +210,8 @@ struct CGColorSpace {
     _private: [u8; 0],
 }
 
+// SAFETY: CGColorSpace is an opaque CoreFoundation type only ever handled by pointer; the encoding
+// is that of `CGColorSpaceRef`.
 unsafe impl RefEncode for CGColorSpace {
     const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColorSpace", &[]));
 }
@@ -233,6 +235,9 @@ extern "C" {
 /// the name up at runtime instead of linking the `kCGColorSpace…` symbol
 /// keeps the binary loadable on OS versions that predate it.
 fn color_space_named(name: &std::ffi::CStr) -> *mut CGColorSpace {
+    // SAFETY: CoreFoundation calls with a NUL-terminated `name`; the temporary CFString is released
+    // here after CGColorSpaceCreateWithName, and the +1 colour space returned is owned by the
+    // caller.
     unsafe {
         let cf = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), K_CF_STRING_ENCODING_UTF8);
         if cf.is_null() {
@@ -255,6 +260,8 @@ fn pq_color_space() -> *mut CGColorSpace {
 }
 
 fn responds_to(obj: &AnyObject, sel: objc2::runtime::Sel) -> bool {
+    // SAFETY: `respondsToSelector:` is declared on NSObject, takes a SEL and returns BOOL; `obj` is
+    // a live Objective-C object.
     let r: Bool = unsafe { msg_send![obj, respondsToSelector: sel] };
     r.as_bool()
 }
@@ -266,12 +273,17 @@ pub(super) struct SavedLayerState {
 }
 
 // The pointer is a retained, immutable CoreFoundation object.
+// SAFETY: the pointer is a retained, immutable CoreFoundation colour space (or null), which may be
+// retained and released from any thread.
 unsafe impl Send for SavedLayerState {}
+// SAFETY: as above: immutable CoreFoundation object, no interior mutability.
 unsafe impl Sync for SavedLayerState {}
 
 impl Drop for SavedLayerState {
     fn drop(&mut self) {
         if !self.colorspace.is_null() {
+            // SAFETY: non-null `colorspace` is the +1 reference taken in `enter_layer_pq`, released
+            // exactly once here.
             unsafe { CFRelease(self.colorspace as *const c_void) };
         }
     }
@@ -279,8 +291,12 @@ impl Drop for SavedLayerState {
 
 /// The `CAMetalLayer` behind a wgpu surface.
 fn with_layer<R>(surface: &wgpu::Surface<'_>, f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
+    // SAFETY: `as_hal` returns None unless the surface is on the Metal backend; the guard borrows
+    // `surface`, which outlives it.
     let hal = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }?;
     let layer = hal.render_layer().lock();
+    // SAFETY: `layer` (the locked CAMetalLayer) lives until the end of this function, which covers
+    // every use of the borrow passed to `f`; a CAMetalLayer is an NSObject.
     let obj: &AnyObject = unsafe { &*(Retained::as_ptr(&layer) as *const AnyObject) };
     Some(f(obj))
 }
@@ -306,6 +322,9 @@ pub(super) fn enter_layer_pq(surface: &wgpu::Surface<'_>, mastering_peak_nits: f
         log::warn!("[hdr-output] no BT.2100 PQ colour space on this OS");
         return None;
     }
+    // SAFETY: the selectors exist on CAMetalLayer with these argument types; `pq` is a non-null +1
+    // colour space (checked above) that the layer retains itself; `old` is retained here before the
+    // layer lets go of it.
     let saved = with_layer(surface, |layer| unsafe {
         let old: *mut CGColorSpace = msg_send![layer, colorspace];
         let old = if old.is_null() { old } else { CFRetain(old as *const c_void) as *mut CGColorSpace };
@@ -316,6 +335,8 @@ pub(super) fn enter_layer_pq(surface: &wgpu::Surface<'_>, mastering_peak_nits: f
         set_edr_metadata(layer, mastering_peak_nits);
         SavedLayerState { colorspace: old }
     });
+    // SAFETY: releases the +1 reference from `pq_color_space()`; the layer took its own in
+    // `setColorspace:` and `pq` is not used again.
     unsafe { CFRelease(pq as *const c_void) };
     saved
 }
@@ -323,6 +344,10 @@ pub(super) fn enter_layer_pq(surface: &wgpu::Surface<'_>, mastering_peak_nits: f
 /// `CAEDRMetadata.HDR10(minLuminance:maxLuminance:opticalOutputScale:)` —
 /// without it the OS clips PQ above the display's headroom instead of
 /// tone-mapping. macOS 10.15 / iOS 16; skipped where absent.
+///
+/// # Safety
+/// `layer` must be a CAMetalLayer; the EDR calls are skipped when the OS lacks `CAEDRMetadata` or
+/// the selector.
 unsafe fn set_edr_metadata(layer: &AnyObject, mastering_peak_nits: f32) {
     let Some(cls) = AnyClass::get(c"CAEDRMetadata") else { return };
     if !responds_to(layer, sel!(setEDRMetadata:)) {
@@ -344,6 +369,9 @@ unsafe fn set_edr_metadata(layer: &AnyObject, mastering_peak_nits: f32) {
 /// Undo [`enter_layer_pq`]. Call right BEFORE the surface is reconfigured
 /// back to its SDR format (which also turns EDR off in wgpu-hal).
 pub(super) fn exit_layer_pq(surface: &wgpu::Surface<'_>, saved: SavedLayerState) {
+    // SAFETY: `saved.colorspace` is null or the +1 colour space captured by `enter_layer_pq`, which
+    // the layer retains on assignment; `setEDRMetadata:` is guarded by respondsToSelector and
+    // receives nil.
     with_layer(surface, |layer| unsafe {
         let _: () = msg_send![layer, setColorspace: saved.colorspace];
         if responds_to(layer, sel!(setEDRMetadata:)) {
@@ -394,6 +422,7 @@ mod tests {
     fn pq_colour_space_resolves() {
         let cs = super::pq_color_space();
         assert!(!cs.is_null());
+        // SAFETY: releases the +1 reference returned by `pq_color_space`; `cs` is not used again.
         unsafe { super::CFRelease(cs as *const std::ffi::c_void) };
     }
 }

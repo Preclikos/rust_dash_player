@@ -421,6 +421,9 @@ impl HdrDetectGl {
     /// Build the reduction programs, FBOs and PBOs. Must be called with
     /// the EGL context current. Any failure is non-fatal for playback —
     /// the caller degrades to seed-only tonemapping.
+    ///
+    /// # Safety
+    /// The EGL context that `gl` belongs to must be current on the calling thread.
     unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
         let vs = compile_shader(gl, glow::VERTEX_SHADER, VS_DETECT_SRC)?;
         let fs_map = compile_shader(gl, glow::FRAGMENT_SHADER, FS_DETECT_MAP_SRC)?;
@@ -504,6 +507,10 @@ impl HdrDetectGl {
     /// window, and return the published (peak, average) once available.
     /// Caller restores draw state afterwards (program, viewport, FBO 0 are
     /// all clobbered here).
+    ///
+    /// # Safety
+    /// The EGL context `gl` belongs to must be current on the calling thread, and `vao` and the
+    /// objects in `self` must have been created on it.
     unsafe fn run(
         &self,
         gl: &glow::Context,
@@ -746,14 +753,24 @@ impl Drop for GlesOesRenderer {
             return;
         }
         // eglDestroyImageKHR needs the display only, no current context.
+        // SAFETY: `fn_egl_destroy_image` is the address `eglGetProcAddress("eglDestroyImageKHR")`
+        // returned in `new` (it fails on null), so it is a valid function of this signature.
         let egl_destroy: FnEglDestroyImageKHR = unsafe { std::mem::transmute(self.fn_egl_destroy_image) };
         for image in images {
+            // SAFETY: `egl_display` is the display captured at init and each `image` was created on
+            // it by eglCreateImageKHR; the images were drained from the cache, so none is used
+            // after this.
             unsafe { egl_destroy(self.egl_display as *mut c_void, image as *mut c_void) };
         }
     }
 }
 
+// SAFETY: the struct holds only GL object names, EGL function addresses and the display as
+// integers, no borrowed pointers; GL is driven only from the render / present-hook thread with the
+// context current.
 unsafe impl Send for GlesOesRenderer {}
+// SAFETY: `&self` methods touch mutable state only through Mutex / atomics (`egl_images`,
+// `hdr_metadata_set`, the detection state, the upload generations).
 unsafe impl Sync for GlesOesRenderer {}
 
 /// Subtitle drawing state: program, NDC-rect uniform, and the GL texture
@@ -815,6 +832,10 @@ impl GlesOesRenderer {
 
     /// Initialise the GL program, VAO/VBO, and OES texture.
     /// Must be called while the EGL context is current (`AdapterContext::lock()` guard held).
+    ///
+    /// # Safety
+    /// The EGL context that `gl` belongs to must be current on the calling thread (the
+    /// `AdapterContext::lock()` guard held).
     pub unsafe fn new(gl: &glow::Context) -> Result<Self, String> {
         // Load all required EGL/GL extension functions via eglGetProcAddress.
         macro_rules! load_fn {
@@ -1103,6 +1124,11 @@ impl GlesOesRenderer {
     /// switch the HDMI output into HDR mode when the PQ layer carries this.
     /// BT.2020 primaries, D65 white point; luminance from the stream's SEI
     /// when available (caller passes nits), else 1000/0.005 defaults.
+    ///
+    /// # Safety
+    /// The EGL context must be current on the calling thread; the surface it attaches the metadata
+    /// to is `eglGetCurrentSurface(EGL_DRAW)`. `fn_egl_surface_attrib` is checked non-zero here, so
+    /// it is the loaded eglSurfaceAttrib.
     unsafe fn set_surface_hdr_metadata(&self, max_nits: f32, max_cll: f32, max_fall: f32) {
         if self.fn_egl_surface_attrib == 0 {
             return;
@@ -1142,6 +1168,12 @@ impl GlesOesRenderer {
     /// Called from the wgpu present hook after `make_current(window_surface)` and
     /// `glBindFramebuffer(DRAW_FRAMEBUFFER, 0)` — so FBO 0 (the EGL window surface)
     /// is the render target. eglSwapBuffers follows immediately after this returns.
+    ///
+    /// # Safety
+    /// Must run inside wgpu's present hook: the EGL context that `gl` belongs to is current on the
+    /// calling thread with the window surface as the draw framebuffer, and `self` was built on that
+    /// context. `ahb_ptr` is null (overlay-only) or a valid AHardwareBuffer that stays alive until
+    /// the frame has been presented (the caller keeps it in `ahb_keepalive`).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn render(
         &self,
@@ -1426,6 +1458,10 @@ impl GlesOesRenderer {
     /// are the video quad's letterbox factors). The bitmap is uploaded
     /// into the persistent GL texture only when its generation changes
     /// (texts persist across many frames).
+    ///
+    /// # Safety
+    /// The EGL context that `gl` belongs to must be current on the calling thread, and `self`'s
+    /// subtitle objects must have been created on it.
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_subtitle(
         &self,
@@ -1506,6 +1542,10 @@ impl GlesOesRenderer {
 impl GlesOesRenderer {
     /// An ASS frame as masks: atlas + vertices uploaded when the frame
     /// changed, then one premultiplied-alpha draw at `rect` (NDC).
+    ///
+    /// # Safety
+    /// The EGL context that `gl` belongs to must be current on the calling thread, and `m`'s
+    /// objects must have been created on it.
     unsafe fn draw_subtitle_masks(
         &self,
         gl: &glow::Context,
@@ -1569,6 +1609,9 @@ const MASK_VERTEX_PAD: usize = crate::renderers::subtitle::ass::LAYER_VERTEX_FLO
 /// context, and wgpu-hal leaves its own unpack state behind (row length
 /// and image height of its last `write_texture`, an unpack buffer): an
 /// upload with that state reads the rows at the wrong stride.
+///
+/// # Safety
+/// The GL context that `gl` belongs to must be current on the calling thread.
 unsafe fn reset_unpack_state(gl: &glow::Context, alignment: i32) {
     gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
     gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
@@ -1578,6 +1621,10 @@ unsafe fn reset_unpack_state(gl: &glow::Context, alignment: i32) {
     gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, alignment);
 }
 
+/// Compile one shader stage; the shader is deleted again on failure.
+///
+/// # Safety
+/// The GL context that `gl` belongs to must be current on the calling thread.
 unsafe fn compile_shader(
     gl: &glow::Context,
     shader_type: u32,
@@ -1594,6 +1641,11 @@ unsafe fn compile_shader(
     Ok(shader)
 }
 
+/// Link a program from a vertex and a fragment shader; the program is deleted again on failure.
+///
+/// # Safety
+/// The GL context that `gl` belongs to must be current on the calling thread; `vs` and `fs` must be
+/// compiled shaders of it.
 unsafe fn link_program(
     gl: &glow::Context,
     vs: glow::Shader,

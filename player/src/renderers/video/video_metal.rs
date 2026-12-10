@@ -101,7 +101,10 @@ pub struct MetalTextureCache {
     raw: CVMetalTextureCacheRef,
 }
 
+// SAFETY: Apple documents CVMetalTextureCache as thread-safe; `raw` is only passed to CV calls and
+// released once in Drop.
 unsafe impl Send for MetalTextureCache {}
+// SAFETY: as above: the cache is thread-safe, so shared references across threads are fine.
 unsafe impl Sync for MetalTextureCache {}
 
 impl MetalTextureCache {
@@ -112,6 +115,8 @@ impl MetalTextureCache {
         // hal::metal::Device borrow lives only as long as the closure /
         // Deref guard; the MTLDevice pointer we pass to CV is retained
         // by CVMetalTextureCacheCreate internally, so it survives.
+        // SAFETY: `as_hal` returns None unless the device is Metal; the pointer is only read while
+        // `device` is borrowed, and CVMetalTextureCacheCreate retains the MTLDevice.
         let mtl_device_ptr: *const c_void = unsafe {
             let hal_dev = device.as_hal::<wgpu::hal::api::Metal>()?;
             let mtl_dev: &Retained<ProtocolObject<dyn MTLDevice>> = hal_dev.raw_device();
@@ -119,6 +124,8 @@ impl MetalTextureCache {
         };
 
         let mut cache: CVMetalTextureCacheRef = ptr::null();
+        // SAFETY: `mtl_device_ptr` is the live MTLDevice of `device`; `cache` is a live out-param;
+        // null allocator and attributes are accepted.
         let rc = unsafe {
             CVMetalTextureCacheCreate(
                 ptr::null(),
@@ -138,6 +145,7 @@ impl MetalTextureCache {
     /// Periodically flush stale CVMetalTextures the cache has hung onto.
     /// Apple recommends calling this every frame; cost is negligible.
     pub fn flush(&self) {
+        // SAFETY: `self.raw` is the non-null cache from `new`, alive until Drop.
         unsafe { CVMetalTextureCacheFlush(self.raw, 0) };
     }
 }
@@ -145,6 +153,8 @@ impl MetalTextureCache {
 impl Drop for MetalTextureCache {
     fn drop(&mut self) {
         if !self.raw.is_null() {
+            // SAFETY: `raw` is the non-null +1 cache from CVMetalTextureCacheCreate, released
+            // exactly once here.
             unsafe { CFRelease(self.raw) };
         }
     }
@@ -169,6 +179,8 @@ pub struct MetalNV12Frame {
 
 // CVMetalTextureRef is a *const c_void wrapper; the underlying CFType is
 // thread-safe to release from any thread.
+// SAFETY: the fields are CoreFoundation references used only to CFRelease in Drop, which CF allows
+// from any thread; the wgpu textures are Send themselves.
 unsafe impl Send for MetalNV12Frame {}
 
 impl MetalNV12Frame {
@@ -194,15 +206,20 @@ impl MetalNV12Frame {
         // Plane dims come from the CVPixelBuffer (NV12: UV plane is half size
         // in both dimensions). AVFrame.width/height isn't used here — we trust
         // the underlying CVPixelBuffer.
+        // SAFETY: `pixel_buffer` is non-null and valid by this function's `# Safety` contract.
         let y_w = unsafe { CVPixelBufferGetWidthOfPlane(pixel_buffer, 0) };
+        // SAFETY: same pixel buffer as above.
         let y_h = unsafe { CVPixelBufferGetHeightOfPlane(pixel_buffer, 0) };
+        // SAFETY: same pixel buffer as above.
         let uv_w = unsafe { CVPixelBufferGetWidthOfPlane(pixel_buffer, 1) };
+        // SAFETY: same pixel buffer as above.
         let uv_h = unsafe { CVPixelBufferGetHeightOfPlane(pixel_buffer, 1) };
 
         // 10-bit ('x420'/'xf20', P010 layout) imports as 16-bit-unorm plane
         // textures; 8-bit NV12 stays R8/RG8. SDR vs HDR-tonemap pipeline is
         // decided by the frame's VideoColorInfo in render_metal_nv12, not
         // by the plane format — an 8-bit VT fallback can still carry PQ.
+        // SAFETY: same pixel buffer as above.
         let pixel_format = unsafe { CVPixelBufferGetPixelFormatType(pixel_buffer) };
         let is_10bit = pixel_format == K_CV_PIXEL_FORMAT_420_YPCBCR10_BIPLANAR_VIDEO_RANGE
             || pixel_format == K_CV_PIXEL_FORMAT_420_YPCBCR10_BIPLANAR_FULL_RANGE;
@@ -248,6 +265,9 @@ impl MetalNV12Frame {
             Ok(v) => v,
             Err(e) => {
                 // Roll back the Y-plane CVMetalTexture so we don't leak.
+                // SAFETY: `cv_y` is the +1 CVMetalTexture from `build_plane_texture`; the frame
+                // that would release it in Drop is never built on this error path, so it is
+                // released only here.
                 unsafe { CFRelease(cv_y) };
                 return Err(e);
             }
@@ -272,6 +292,9 @@ impl Drop for MetalNV12Frame {
         // done sampling them: the MTLTexture retain held by the
         // wgpu::Textures does not keep the IOSurface out of the decoder's
         // pool (see render_cv_pixel_buffer, which defers this drop).
+        // SAFETY: each non-null ref is the +1 CVMetalTexture from
+        // CVMetalTextureCacheCreateTextureFromImage, owned by this frame and released exactly once,
+        // here.
         unsafe {
             if !self._cv_y.is_null() {
                 CFRelease(self._cv_y);
@@ -299,6 +322,8 @@ fn build_plane_texture(
 ) -> Result<(CVMetalTextureRef, wgpu::Texture), String> {
     // Step 1: CV creates / fetches a cached CVMetalTexture for this plane.
     let mut cv_tex: CVMetalTextureRef = ptr::null();
+    // SAFETY: `cache.raw` is a valid cache and `pixel_buffer` a valid CVPixelBuffer (contract of
+    // `MetalNV12Frame::new`); `cv_tex` is a live out-param.
     let rc = unsafe {
         CVMetalTextureCacheCreateTextureFromImage(
             ptr::null(),
@@ -322,11 +347,16 @@ fn build_plane_texture(
     // Step 2: extract the MTLTexture handle. CV returns an autoreleased
     // id<MTLTexture> — Retained::retain bumps the refcount to +1 so the
     // texture survives even if CV drops its internal reference.
+    // SAFETY: `cv_tex` is the non-null texture created above.
     let mtl_tex_raw: *mut c_void = unsafe { CVMetalTextureGetTexture(cv_tex) };
     if mtl_tex_raw.is_null() {
+        // SAFETY: releases the +1 `cv_tex` created above; it is not returned on this path.
         unsafe { CFRelease(cv_tex) };
         return Err(format!("CVMetalTextureGetTexture(plane {}) returned null", plane_index));
     }
+    // SAFETY: `mtl_tex_raw` is a non-null id<MTLTexture> kept alive by `cv_tex`, and
+    // `Retained::retain` takes its own +1; the CFRelease on failure drops the +1 of `cv_tex`, which
+    // is not returned.
     let retained: Retained<ProtocolObject<dyn MTLTexture>> = unsafe {
         let typed: *mut ProtocolObject<dyn MTLTexture> = mtl_tex_raw.cast();
         match Retained::retain(typed) {
@@ -357,6 +387,8 @@ fn build_plane_texture(
         view_formats: &[],
     };
 
+    // SAFETY: `retained` is a live MTLTexture whose pixel format matches `wgpu_format` (chosen
+    // together with `mtl_pixel_format`), 2D, one mip and one layer, `width` x `height` as created.
     let hal_texture = unsafe {
         wgpu::hal::metal::Device::texture_from_raw(
             retained,
@@ -374,6 +406,9 @@ fn build_plane_texture(
         )
     };
 
+    // SAFETY: `hal_texture` was built on the Metal backend of this `device` (the cache creation
+    // already required Metal), and `desc` matches it: format, size, one mip, one sample,
+    // TEXTURE_BINDING.
     let wgpu_texture = unsafe {
         // create_texture_from_hal derives HAL usage from the descriptor:
         // `desc.usage` advertises TEXTURE_BINDING (sampling). Metal has no

@@ -62,6 +62,9 @@ impl AndroidFrameKeepalive for VulkanFrameKeepalive {}
 impl Drop for VulkanFrameKeepalive {
     fn drop(&mut self) {
         use wgpu::hal::api::Vulkan;
+        // SAFETY: `as_hal` returns None unless the device is Vulkan; `memory` was allocated from
+        // this device for the imported AHB image and is freed exactly once, here (the image itself
+        // belongs to wgpu).
         unsafe {
             if let Some(raw_dev) = self.device.as_hal::<Vulkan>() {
                 raw_dev.raw_device().free_memory(self.memory, None);
@@ -637,6 +640,8 @@ impl VideoRenderer {
         });
 
         let surface = match surface_source {
+            // SAFETY: `window` / `display` are the host's raw handles, which the host keeps alive
+            // for as long as the renderer exists (constructor contract).
             SurfaceSource::RawHandle { window, display } => unsafe {
                 instance
                     .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
@@ -646,6 +651,8 @@ impl VideoRenderer {
                     .map_err(|e| format!("wgpu surface: {e}"))?
             },
             #[cfg(any(target_os = "ios", target_os = "macos"))]
+            // SAFETY: `layer` is the host's CAMetalLayer pointer, kept alive by the host for the
+            // renderer's lifetime.
             SurfaceSource::MetalLayer(layer) => unsafe {
                 instance
                     .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
@@ -667,6 +674,8 @@ impl VideoRenderer {
                 let raw_display_handle = RawDisplayHandle::Web(WebDisplayHandle::new());
                 // The surface clones the canvas handle internally, so
                 // `canvas` only has to outlive this call.
+                // SAFETY: the handle points at `canvas`, which outlives this call, and the surface
+                // clones the canvas internally.
                 unsafe {
                     instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                         raw_display_handle: Some(raw_display_handle),
@@ -997,6 +1006,9 @@ impl VideoRenderer {
         // locking the EGL context to run the GL setup calls.
         #[cfg(target_os = "android")]
         let gles_oes_renderer = if backend == wgpu::Backend::Gl {
+            // SAFETY: the backend is GL (checked above), so `as_hal::<Gles>` is the real device;
+            // `ctx.lock()` makes the EGL context current for the closure, which is what
+            // `GlesOesRenderer::new` requires.
             unsafe {
                 device.as_hal::<wgpu::hal::api::Gles>().and_then(|dev| {
                     let ctx = dev.context();
@@ -1875,12 +1887,18 @@ impl VideoRenderer {
     ) {
         let oes_arc = Arc::clone(oes);
         let pending_clone = Arc::clone(gles_oes_pending);
+        // SAFETY: `as_hal` returns None unless the surface is on the GL backend; the guard is only
+        // used to install the hook.
         if let Some(s) = unsafe { surface.as_hal::<wgpu::hal::api::Gles>() } {
             use std::ops::Deref;
             let s_ref: &wgpu::hal::gles::Surface = s.deref();
             s_ref.set_present_hook(Box::new(move |gl, w, h| {
                 let frame = pending_clone.lock().unwrap().take();
                 if let Some(f) = frame {
+                    // SAFETY: the hook runs inside wgpu's present() with the EGL context current
+                    // and the window surface bound, which `render` requires; `oes_arc` was built on
+                    // that GL context; `f.ahb_ptr` is 0 or an AHardwareBuffer kept alive by
+                    // `ahb_keepalive` for an extra frame.
                     if let Err(e) = unsafe {
                         oes_arc.render(
                             gl,
@@ -1958,6 +1976,8 @@ impl VideoRenderer {
                 return;
             };
             let raw = RawWindowHandle::AndroidNdk(AndroidNdkWindowHandle::new(window));
+            // SAFETY: `native_window` is non-null (checked above) and the host keeps it acquired
+            // until the next call or the renderer's drop (see the doc comment).
             unsafe {
                 instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
                     raw_display_handle: Some(RawDisplayHandle::Android(AndroidDisplayHandle::new())),
@@ -2881,6 +2901,8 @@ impl VideoRenderer {
             // setting. The perform() hop is trivially cheap.
             let win = self.android_window.load(std::sync::atomic::Ordering::Acquire)
                 as *mut ndk_sys::ANativeWindow;
+            // SAFETY: `win` is non-zero (checked just above) and is the host window stored by the
+            // constructor / `set_android_surface`, which the host keeps acquired.
             let rc = unsafe {
                 set_buffers_dataspace(win, ndk_sys::ADataSpace::ADATASPACE_BT2020_PQ.0 as i32)
             };
@@ -3142,6 +3164,9 @@ impl VideoRenderer {
         // refuses to compile this as an async fn. The owned `frame.buffer`
         // keeps the AHB alive across imports.
         let img_mem = {
+            // SAFETY: `frame.buffer` is an owned, live AHardwareBuffer (non-null unwrapped here);
+            // the view is unowned, so dropping it releases nothing, and it ends before the next
+            // await.
             let hb_view = unsafe {
                 HardwareBuffer::from_ptr(
                     std::ptr::NonNull::new(frame.buffer.as_ptr()).unwrap(),

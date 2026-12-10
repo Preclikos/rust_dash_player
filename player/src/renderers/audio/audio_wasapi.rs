@@ -78,6 +78,8 @@ pub(super) fn spatial_sound_enabled() -> bool {
         log::info!("[audio] RUST_PLAYER_SPATIAL=0 — Windows spatial output disabled");
         return false;
     }
+    // SAFETY: COM is initialised on this thread by the `ComGuard` for the whole closure; the
+    // enumerator and device are locals owned by it.
     let res = unsafe {
         (|| -> windows::core::Result<bool> {
             let _com = ComGuard::init();
@@ -100,6 +102,9 @@ pub(super) fn spatial_sound_enabled() -> bool {
 
 /// True when the spatial audio platform offers `dev` a render stream (spatial
 /// sound switched on for it).
+///
+/// # Safety
+/// COM must be initialised on the calling thread; `dev` is a live IMMDevice.
 unsafe fn spatializes(dev: &IMMDevice) -> bool {
     dev.Activate::<ISpatialAudioClient>(CLSCTX_ALL, None)
         .and_then(|sac| sac.IsSpatialAudioStreamAvailable(&ISpatialAudioObjectRenderStream::IID, None))
@@ -109,6 +114,8 @@ unsafe fn spatializes(dev: &IMMDevice) -> bool {
 /// Run the 7.1 writer until `stopped`, rebuilding the stream whenever it dies
 /// or the default device changes.
 pub(super) fn run(shared: &OutputShared, rate: u32, stopped: &AtomicBool, enabled: &AtomicBool) {
+    // SAFETY: CoInitializeEx for this writer thread; the guard is a local of `run`, dropped on the
+    // same thread, which balances it.
     let _com = unsafe { ComGuard::init() };
     let mut failures = 0u32;
     // `epoch` ms of the last buffer the previous stream took, once one died,
@@ -117,6 +124,7 @@ pub(super) fn run(shared: &OutputShared, rate: u32, stopped: &AtomicBool, enable
     let mut gap_from: Option<(u64, u64, String)> = None;
     while !stopped.load(Ordering::Relaxed) {
         let spatial = enabled.load(Ordering::Relaxed);
+        // SAFETY: COM is initialised on this thread by `_com`, which outlives the stream.
         match unsafe { Stream::open(rate, spatial) } {
             Ok(stream) => {
                 // The HUD prints the stream's channel count next to it.
@@ -156,6 +164,8 @@ pub(super) fn run(shared: &OutputShared, rate: u32, stopped: &AtomicBool, enable
                 }
                 failures = 0;
                 shared.last_callback_ms.store(shared.now_ms(), Ordering::Relaxed);
+                // SAFETY: same thread as `Stream::open` (COM initialised); `stream` owns its COM
+                // interfaces and event handle until it is dropped after this call.
                 let why = match unsafe { stream.pump(shared, rate, stopped, enabled) } {
                     Ok(Exit::Stopped) => break,
                     Ok(Exit::ModeChanged) => {
@@ -190,6 +200,9 @@ pub(super) fn run(shared: &OutputShared, rate: u32, stopped: &AtomicBool, enable
 }
 
 /// The device's display name ("Headphones (JBL Live 770NC)"), or its id.
+///
+/// # Safety
+/// COM must be initialised on the calling thread; `dev` is a live IMMDevice.
 unsafe fn friendly_name(dev: &IMMDevice, id: &str) -> String {
     use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
     dev.OpenPropertyStore(STGM_READ)
@@ -207,6 +220,9 @@ enum Exit {
 }
 
 /// Endpoint id of the current default render device.
+///
+/// # Safety
+/// COM must be initialised on the calling thread; `en` is a live IMMDeviceEnumerator.
 unsafe fn default_device_id(en: &IMMDeviceEnumerator) -> windows::core::Result<String> {
     let id = en.GetDefaultAudioEndpoint(eRender, eConsole)?.GetId()?;
     let out = id.to_string().unwrap_or_default();
@@ -241,6 +257,11 @@ struct Stream {
 }
 
 impl Stream {
+    /// Open the default render endpoint as a shared-mode event-driven stream.
+    ///
+    /// # Safety
+    /// COM must be initialised (MTA) on the calling thread. The returned stream owns its interfaces
+    /// and event handle and must be used and dropped on that same thread.
     unsafe fn open(rate: u32, spatial: bool) -> windows::core::Result<Self> {
         let (ch, mask) = if spatial { (CHANNELS, MASK_7POINT1_SURROUND) } else { (2, MASK_STEREO) };
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -310,6 +331,10 @@ impl Stream {
 
     /// Feed the stream until `stopped`, the default device changes, or a
     /// WASAPI error (Err: rebuild).
+    ///
+    /// # Safety
+    /// COM must be initialised on the calling thread, the one that opened `self`; `self.client`,
+    /// `self.render` and `self.event` are live until `self` is dropped.
     unsafe fn pump(
         &self,
         shared: &OutputShared,
@@ -395,6 +420,10 @@ impl Stream {
     /// Let the queued PCM play out (bounded) before the stream is dropped, so
     /// a controlled switch loses no content. `queued_ms` keeps the queue as of
     /// the last write: the drain time is part of the measured gap either way.
+    ///
+    /// # Safety
+    /// COM must be initialised on the calling thread, the one that opened `self`; `self.client` is
+    /// live.
     unsafe fn drain(&self, _rate: u32) {
         let start = std::time::Instant::now();
         let mut left = self.client.GetCurrentPadding().unwrap_or(0);
@@ -410,6 +439,9 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
+        // SAFETY: `client` and `event` are owned by this Stream (created in `open`) and valid until
+        // this drop finishes; the event handle is closed only here. Drop runs on the writer thread
+        // that initialised COM.
         unsafe {
             let _ = self.client.Stop();
             let _ = CloseHandle(self.event);
@@ -421,6 +453,11 @@ impl Drop for Stream {
 struct ComGuard(bool);
 
 impl ComGuard {
+    /// CoInitializeEx(MTA) for the calling thread.
+    ///
+    /// # Safety
+    /// The caller must keep the returned guard on this thread and drop it there: it balances the
+    /// CoInitializeEx made here.
     unsafe fn init() -> Self {
         Self(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok())
     }
@@ -429,6 +466,8 @@ impl ComGuard {
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.0 {
+            // SAFETY: balances the successful CoInitializeEx made in `init` (`self.0`), on the same
+            // thread since the guard is a local of `run`.
             unsafe { CoUninitialize() };
         }
     }
