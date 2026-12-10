@@ -21,7 +21,7 @@ pub struct TextAdaptation {
     /// DASH `<Role value="..."/>`s (e.g. `"subtitle"`, `"caption"`,
     /// `"forced-subtitle"`). Most adaptation sets carry zero or one.
     pub roles: Vec<String>,
-    pub representations: Vec<TextRepresenation>,
+    pub representations: Vec<TextRepresentation>,
 }
 
 impl TextAdaptation {
@@ -56,7 +56,7 @@ impl TextAdaptation {
 }
 
 #[derive(Clone)]
-pub struct TextRepresenation {
+pub struct TextRepresentation {
     pub id: u32,
     /// Raw codecs string from MPD `@codecs`, e.g. `"wvtt"`, `"stpp"`,
     /// `"ttml"`. May be empty for sidecar TTML.
@@ -95,7 +95,7 @@ pub struct TextRepresenation {
     /// `set_subtitle_track` — rather than a second, parallel "external
     /// subtitles" mode every consumer would have to special-case.
     ///
-    /// `Arc` because `TextRepresenation` is cloned freely (into the track
+    /// `Arc` because `TextRepresentation` is cloned freely (into the track
     /// list, into the selection cell, into the spawned task) and the cue
     /// list is the one part of it that isn't cheap to copy.
     pub external_cues: Option<Arc<Vec<VttCue>>>,
@@ -106,7 +106,7 @@ pub struct TextRepresenation {
     pub fonts: Vec<crate::manifest::FontDownload>,
 }
 
-impl TextRepresenation {
+impl TextRepresentation {
     pub fn codec_short(&self) -> &str {
         let c = self.codecs.as_str();
         if self.is_ass() {

@@ -832,9 +832,9 @@ impl VideoRenderer {
         ];
 
         let cap = surface.get_capabilities(&adapter);
-        let preffered_sufrace_format = select_preferred_format(&cap.formats, &preferred_formats);
+        let preferred_surface_format = select_preferred_format(&cap.formats, &preferred_formats);
 
-        let surface_format = match preffered_sufrace_format {
+        let surface_format = match preferred_surface_format {
             Some(format) => format,
             None => cap.formats[0],
         };

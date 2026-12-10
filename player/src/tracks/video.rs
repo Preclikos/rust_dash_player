@@ -16,7 +16,7 @@ pub struct VideoAdaptation {
     /// value="..."/>` (e.g. "main", "alternate").
     pub roles: Vec<String>,
 
-    pub representations: Vec<VideoRepresenation>,
+    pub representations: Vec<VideoRepresentation>,
 }
 
 impl VideoAdaptation {
@@ -28,7 +28,7 @@ impl VideoAdaptation {
 }
 
 #[derive(Clone)]
-pub struct VideoRepresenation {
+pub struct VideoRepresentation {
     pub id: u32,
 
     pub base_url: String,
@@ -56,7 +56,7 @@ pub struct VideoRepresenation {
     pub dolby_vision: bool,
 }
 
-impl VideoRepresenation {
+impl VideoRepresentation {
     /// Human-readable codec family. See PLAYER_INTEGRATION.md §5 for the
     /// canonical mapping table.
     pub fn codec_short(&self) -> &str {
@@ -157,8 +157,8 @@ mod tests {
             .expect("stub segment")
     }
 
-    fn rep(codecs: &str, w: u32, h: u32, hdr10: bool, dolby_vision: bool) -> VideoRepresenation {
-        VideoRepresenation {
+    fn rep(codecs: &str, w: u32, h: u32, hdr10: bool, dolby_vision: bool) -> VideoRepresentation {
+        VideoRepresentation {
             id: 1,
             base_url: String::new(),
             file_url: String::new(),

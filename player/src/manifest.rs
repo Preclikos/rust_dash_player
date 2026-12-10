@@ -181,7 +181,7 @@ pub struct AdaptationSet {
     // and the parser blows up with "duplicate field SupplementalProperty".
     // HDR/DV detection therefore relies on a post-hoc raw-XML scan
     // (`manifest::extract_property_values`) at track-build time, not on
-    // serde fields. See VideoRepresenation::is_hdr10 / is_dolby_vision.
+    // serde fields. See VideoRepresentation::is_hdr10 / is_dolby_vision.
 
     #[serde(rename = "Representation")]
     pub representations: Vec<Representation>,

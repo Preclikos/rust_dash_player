@@ -377,7 +377,7 @@ current playback PTS — media that survives a network drop right now.
 representations. Useful accessors:
 
 ```rust
-// VideoRepresenation
+// VideoRepresentation
 r.label()                  // "1080p HEVC 10-bit · 8.5 Mbps · HDR10"
 r.codec_short()            // "HEVC" / "H.264" / "AV1" / "Dolby Vision"
 r.is_hdr10() / r.is_dolby_vision() / r.is_10bit()
@@ -554,7 +554,7 @@ player.set_subtitle_track(&track);        // same call as a manifest track
 ```
 
 - Appears in `get_tracks().text` after the manifest's own text
-  adaptations; `TextRepresenation::is_external()` tells them apart, and
+  adaptations; `TextRepresentation::is_external()` tells them apart, and
   `label()` reports a cue count instead of a bitrate.
 - SubRip (`.srt`) and WebVTT (`.vtt`) are both accepted, detected from the
   payload rather than the file name.

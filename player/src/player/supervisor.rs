@@ -52,7 +52,7 @@ async fn wait_for_video_window(window: &DirectWindow, direct: bool, stop_flag: &
 /// A soft video switch handed to the supervisor.
 #[derive(Clone)]
 pub(crate) struct SoftSwitch {
-    pub repr: VideoRepresenation,
+    pub repr: VideoRepresentation,
     /// Splice where OLD's downloaded media ends instead of at the next
     /// segment boundary. The ABR engine's switches do: everything already
     /// downloaded plays, and NEW takes over behind it. Splicing at the next
@@ -104,7 +104,7 @@ pub(crate) struct SoftSwitch {
 pub(super) async fn video_supervisor(
     // DIAG: pipeline generation id (see video_sync_loop).
     gen: u64,
-    initial_repr: VideoRepresenation,
+    initial_repr: VideoRepresentation,
     initial_start_index: usize,
     frame_sender: Sender<DecodedVideoFrame>,
     video_ready: Arc<Notify>,
@@ -155,7 +155,7 @@ pub(super) async fn video_supervisor(
     // reaches the host tells the whole story (the first failure is often the
     // cause, the last one only its echo through the retries).
     let mut failures = FailureLog::default();
-    let spawn_pipeline = |repr: VideoRepresenation,
+    let spawn_pipeline = |repr: VideoRepresentation,
                           start_index: usize,
                           local_stop: Arc<Notify>,
                           local_stop_flag: Arc<AtomicBool>|
@@ -233,8 +233,8 @@ pub(super) async fn video_supervisor(
 const DECRYPT_BYTES_PER_SEC: f64 = 16.0 * 1024.0 * 1024.0;
 
 /// Download throughput the ABR estimator is currently seeing, in BYTES/s.
-fn measured_download_bps(stats: &StatsState) -> f64 {
-    stats.bandwidth_bps_ewma.load(Ordering::Relaxed) as f64 / 8.0
+fn measured_download_bytes_per_sec(stats: &StatsState) -> f64 {
+    stats.bandwidth_bps_estimate.load(Ordering::Relaxed) as f64 / 8.0
 }
 
 /// How long the swap may hold the OLD rung past the segment boundary waiting
@@ -514,7 +514,7 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
                 .map(|seg| (seg.end_time().saturating_sub(seg.start_time())).as_secs_f64())
                 .unwrap_or(0.0);
             let bytes = new_repr.bandwidth as f64 / 8.0 * seg_secs;
-            let dl_secs = bytes / measured_download_bps(&stats).max(1.0);
+            let dl_secs = bytes / measured_download_bytes_per_sec(&stats).max(1.0);
             let prep_secs = bytes / DECRYPT_BYTES_PER_SEC;
             let needed = Duration::from_secs_f64((dl_secs + prep_secs) * 1.3);
             if lead < needed && new_start + 1 < new_repr.segments.len() {
@@ -553,7 +553,7 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
                 new_repr.height,
                 new_start,
                 boundary_ahead_ms as f64 / 1000.0,
-                measured_download_bps(&stats) * 8.0 / 1_000_000.0
+                measured_download_bytes_per_sec(&stats) * 8.0 / 1_000_000.0
             ),
         );
         let swap_t0 = Instant::now();

@@ -674,7 +674,7 @@ const WEBCRYPTO_MIN_BYTES: usize = 512 * 1024;
 
 /// Build a `TrackInfo` snapshot from a video representation. Used by
 /// `TrackChanged` events on both user-driven and ABR-driven switches.
-pub(super) fn video_track_info(repr: &VideoRepresenation) -> TrackInfo {
+pub(super) fn video_track_info(repr: &VideoRepresentation) -> TrackInfo {
     TrackInfo {
         representation_id: repr.id,
         codec: repr.codec_short().to_string(),
@@ -714,7 +714,7 @@ pub(super) fn audio_track_info(
 }
 
 /// Build a `TrackInfo` snapshot from a subtitle representation.
-pub(super) fn text_track_info(repr: &crate::tracks::text::TextRepresenation) -> TrackInfo {
+pub(super) fn text_track_info(repr: &crate::tracks::text::TextRepresentation) -> TrackInfo {
     TrackInfo {
         representation_id: repr.id,
         codec: repr.codec_short().to_string(),
@@ -762,7 +762,7 @@ pub(super) async fn download_and_queue(
         if matches!(track, crate::debug::Track::Video) {
             let est = s.bandwidth_estimator.lock().unwrap().sample(dl_data.len(), dl_elapsed);
             if let Some(bps) = est {
-                s.bandwidth_bps_ewma.store(bps, Ordering::Relaxed);
+                s.bandwidth_bps_estimate.store(bps, Ordering::Relaxed);
             }
         }
         s.bandwidth_bytes_total

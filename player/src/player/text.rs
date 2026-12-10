@@ -58,7 +58,7 @@ pub(super) fn external_track(
     id: u32,
     parsed: crate::parsers::sidecar::ParsedSidecar,
     options: &ExternalSubtitleOptions,
-) -> (crate::tracks::text::TextRepresenation, crate::tracks::text::TextAdaptation) {
+) -> (crate::tracks::text::TextRepresentation, crate::tracks::text::TextAdaptation) {
     use crate::parsers::sidecar::SubtitleFormat;
     let mime_type = match parsed.format {
         SubtitleFormat::SubRip => "application/x-subrip",
@@ -67,7 +67,7 @@ pub(super) fn external_track(
     }
     .to_string();
 
-    let representation = crate::tracks::text::TextRepresenation {
+    let representation = crate::tracks::text::TextRepresentation {
         id,
         // `wvtt` for SubRip too: by this point the cues are parsed and
         // everything downstream only sees WebVTT cues. ASS keeps its own
@@ -121,11 +121,11 @@ pub(super) fn external_track(
 /// audio switch fires: a seek during the single-file download, or any seek
 /// during CMAF streaming, ended the subtitles for good.
 pub(super) async fn text_play<V: VideoSink>(
-    text_representation: crate::tracks::text::TextRepresenation,
+    text_representation: crate::tracks::text::TextRepresentation,
     stop_epoch: Arc<AtomicU64>,
     http: Arc<HttpClient>,
     video_sink: Arc<V>,
-    active: Arc<StdMutex<Option<crate::tracks::text::TextRepresenation>>>,
+    active: Arc<StdMutex<Option<crate::tracks::text::TextRepresentation>>>,
     // the player's selection counter and the value it had for this run
     target: (Arc<AtomicU64>, u64),
     position_ms: Arc<AtomicU64>,
@@ -137,7 +137,7 @@ pub(super) async fn text_play<V: VideoSink>(
     // Helper: did the consumer change subtitle selection out from under
     // us? Any newer selection counts, the same track picked again too.
     let target_id = text_representation.id;
-    let still_selected = |active: &Arc<StdMutex<Option<crate::tracks::text::TextRepresenation>>>| -> bool {
+    let still_selected = |active: &Arc<StdMutex<Option<crate::tracks::text::TextRepresentation>>>| -> bool {
         target.0.load(Ordering::SeqCst) == target.1
             && active.lock().unwrap().as_ref().is_some_and(|r| r.id == target_id)
     };

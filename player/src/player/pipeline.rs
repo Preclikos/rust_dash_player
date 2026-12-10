@@ -110,7 +110,7 @@ impl VideoPrefetch {
 /// safe to run concurrently with another representation's live decoder.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn video_prefetch(
-    repr: &VideoRepresenation,
+    repr: &VideoRepresentation,
     start_index: usize,
     stop: Arc<Notify>,
     stop_flag: Arc<AtomicBool>,
@@ -583,7 +583,7 @@ pub(super) fn flatten_task_result<T>(
 }
 
 pub(super) async fn video_play(
-    video_representation: VideoRepresenation,
+    video_representation: VideoRepresentation,
     start_index: usize,
     video_ready: Arc<Notify>,
     sender: Sender<DecodedVideoFrame>,

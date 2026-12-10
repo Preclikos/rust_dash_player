@@ -70,7 +70,7 @@ use tokio::{join, sync::mpsc::Sender};
 use crate::tracks::audio::{AudioAdaptation, AudioRepresentation};
 use crate::tracks::{
     segment::Segment,
-    video::{VideoAdaptation, VideoRepresenation},
+    video::{VideoAdaptation, VideoRepresentation},
 };
 use url::Url;
 
@@ -264,8 +264,8 @@ pub(crate) struct StatsState {
     /// Segment-download throughput estimate in bits per second (the value of
     /// `bandwidth_estimator`), surfaced via `Position.bandwidth_bps` and
     /// consumed by the ABR engine.
-    bandwidth_bps_ewma: AtomicU64,
-    /// Dual time-weighted EWMA behind `bandwidth_bps_ewma`, fed by video
+    bandwidth_bps_estimate: AtomicU64,
+    /// Dual time-weighted EWMA behind `bandwidth_bps_estimate`, fed by video
     /// segment downloads (see [`crate::abr::BandwidthEstimator`]).
     bandwidth_estimator: StdMutex<crate::abr::BandwidthEstimator>,
     /// Total media bytes downloaded this session — the ABR engine does not
@@ -542,7 +542,7 @@ pub struct Player<V: VideoSink = DefaultVideoSink, A: AudioSink = AudioRenderer>
     /// Shared, never mutated in place: the ABR tick takes an `Arc` clone
     /// instead of deep-copying every representation's segment list.
     video_adaptation: Arc<StdMutex<Option<Arc<VideoAdaptation>>>>,
-    video_representation: Arc<StdMutex<Option<VideoRepresenation>>>,
+    video_representation: Arc<StdMutex<Option<VideoRepresentation>>>,
 
     audio_adaptation: Arc<StdMutex<Option<AudioAdaptation>>>,
     audio_representation: Arc<StdMutex<Option<AudioRepresentation>>>,
@@ -626,7 +626,7 @@ pub struct Player<V: VideoSink = DefaultVideoSink, A: AudioSink = AudioRenderer>
     /// Currently-selected subtitle representation. `None` means
     /// subtitles disabled — text_play won't spawn. Consumer toggles via
     /// `set_subtitle_track` / `clear_subtitle_track`.
-    subtitle_representation: Arc<StdMutex<Option<crate::tracks::text::TextRepresenation>>>,
+    subtitle_representation: Arc<StdMutex<Option<crate::tracks::text::TextRepresentation>>>,
     /// Bumped by every `set_subtitle_track` / `clear_subtitle_track`: a
     /// `text_play` started for an older selection queues nothing, even when
     /// the same track was picked again (its cues would arrive twice).
@@ -1438,7 +1438,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
     pub fn set_video_track(
         &self,
         adaptation: &VideoAdaptation,
-        representation: &VideoRepresenation,
+        representation: &VideoRepresentation,
     ) {
         *self.video_adaptation.lock().unwrap() = Some(Arc::new(adaptation.clone()));
         *self.video_representation.lock().unwrap() = Some(representation.clone());
@@ -1499,7 +1499,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         }
     }
 
-    pub fn current_video_representation(&self) -> Option<VideoRepresenation> {
+    pub fn current_video_representation(&self) -> Option<VideoRepresentation> {
         self.video_representation.lock().unwrap().clone()
     }
 
@@ -1516,7 +1516,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
     ///     should see the chosen quality NOW, not at the next segment
     ///     boundary like the soft path does. Brief A/V resync (~100-200ms)
     ///     is the price, intentional.
-    pub fn change_video_track(&self, representation: &VideoRepresenation) {
+    pub fn change_video_track(&self, representation: &VideoRepresentation) {
         let already = self
             .video_representation
             .lock()
@@ -1558,7 +1558,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
     /// Splices at the next segment boundary (so a test sees the switch
     /// within seconds); the ABR engine's own switches wait for the end of
     /// the downloaded buffer instead.
-    pub fn change_video_track_soft(&self, representation: &VideoRepresenation) {
+    pub fn change_video_track_soft(&self, representation: &VideoRepresentation) {
         self.apply_video_representation_soft(representation, false, None);
     }
 
@@ -1578,7 +1578,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
     /// `SoftSwitch::keep_ahead_ms`).
     fn apply_video_representation_soft(
         &self,
-        representation: &VideoRepresenation,
+        representation: &VideoRepresentation,
         at_buffer_end: bool,
         keep_ahead_ms: Option<u64>,
     ) {
@@ -2086,7 +2086,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         &self,
         bytes: &[u8],
         options: ExternalSubtitleOptions,
-    ) -> Result<crate::tracks::text::TextRepresenation, Box<dyn Error>> {
+    ) -> Result<crate::tracks::text::TextRepresentation, Box<dyn Error>> {
         let parsed = crate::parsers::sidecar::parse(
             bytes,
             options.format,
@@ -2157,7 +2157,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
     /// running, has finished, or hasn't been called yet. Single-file
     /// VTT downloads once then exits; CMAF streaming fetches a window around
     /// the playhead until every segment is in or `clear_subtitle_track` fires.
-    pub fn set_subtitle_track(&self, representation: &crate::tracks::text::TextRepresenation) {
+    pub fn set_subtitle_track(&self, representation: &crate::tracks::text::TextRepresentation) {
         *self.subtitle_representation.lock().unwrap() = Some(representation.clone());
         let _ = self.events.send(PlayerEvent::TrackChanged {
             kind: TrackKind::Subtitle,
@@ -2253,7 +2253,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         self.video_renderer.clear_subtitles();
     }
 
-    pub fn current_subtitle_representation(&self) -> Option<crate::tracks::text::TextRepresenation> {
+    pub fn current_subtitle_representation(&self) -> Option<crate::tracks::text::TextRepresentation> {
         self.subtitle_representation.lock().unwrap().clone()
     }
 
@@ -2343,7 +2343,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             true
         });
 
-        let ewma_bps = self.stats.bandwidth_bps_ewma.load(Ordering::Relaxed);
+        let ewma_bps = self.stats.bandwidth_bps_estimate.load(Ordering::Relaxed);
         // Warmup: don't switch until we have *some* sample. Otherwise the
         // very first tick would always pick the lowest rung.
         if ewma_bps == 0 {
@@ -3338,7 +3338,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             audio,
             sync,
             network: DebugNetwork {
-                bandwidth_bps: load(&st.bandwidth_bps_ewma),
+                bandwidth_bps: load(&st.bandwidth_bps_estimate),
                 bytes_total: load(&st.bandwidth_bytes_total),
                 net_stall_ms: load(&d.net_stall_last_ms),
             },
@@ -3949,8 +3949,8 @@ hi
         player.stop().await;
     }
 
-    fn ass_track(url: &str) -> crate::tracks::text::TextRepresenation {
-        crate::tracks::text::TextRepresenation {
+    fn ass_track(url: &str) -> crate::tracks::text::TextRepresentation {
+        crate::tracks::text::TextRepresentation {
             id: 7,
             codecs: "ass".to_string(),
             mime_type: "text/x-ssa".to_string(),

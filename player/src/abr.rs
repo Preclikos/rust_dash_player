@@ -26,7 +26,7 @@
 
 use std::time::Duration;
 
-use crate::tracks::video::VideoRepresenation;
+use crate::tracks::video::VideoRepresentation;
 
 /// Configures how the player picks among the video representations in the
 /// currently selected `VideoAdaptation`.
@@ -85,7 +85,7 @@ impl AbrVideoProfile {
     /// Returns an empty `Vec` only when the profile filters out every
     /// representation — caller should keep the currently-playing rep in
     /// that case rather than picking something the policy forbids.
-    pub fn filter_indices(&self, reps: &[VideoRepresenation]) -> Vec<usize> {
+    pub fn filter_indices(&self, reps: &[VideoRepresentation]) -> Vec<usize> {
         let any_hdr = reps.iter().any(|r| r.hdr10 || r.dolby_vision);
         reps.iter()
             .enumerate()
@@ -94,7 +94,7 @@ impl AbrVideoProfile {
             .collect()
     }
 
-    fn allows(&self, r: &VideoRepresenation, any_hdr_in_set: bool) -> bool {
+    fn allows(&self, r: &VideoRepresentation, any_hdr_in_set: bool) -> bool {
         // A Dolby Vision rep without a playable base layer (profile 5
         // IPTPQc2) can never render correctly — no profile may select it.
         if r.dolby_vision && !r.dv_base_layer_playable() {
@@ -1217,11 +1217,11 @@ mod tests {
 
     // ---- AbrVideoProfile filter tests ----
 
-    fn make_rep(id: u32, codecs: &str, hdr10: bool, dolby_vision: bool) -> VideoRepresenation {
+    fn make_rep(id: u32, codecs: &str, hdr10: bool, dolby_vision: bool) -> VideoRepresentation {
         use crate::tracks::segment::Segment;
         let empty_seg = Segment::new(&String::new(), &String::new(), 0, 0, None, None, None)
             .expect("test stub segment");
-        VideoRepresenation {
+        VideoRepresentation {
             id,
             base_url: String::new(),
             file_url: String::new(),

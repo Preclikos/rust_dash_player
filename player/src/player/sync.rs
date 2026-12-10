@@ -998,7 +998,7 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
                 position: Duration::from_millis(pts_ms),
                 duration: media_duration,
                 buffered_ahead_secs: ahead_ms as f32 / 1000.0,
-                bandwidth_bps: stats.bandwidth_bps_ewma.load(Ordering::Relaxed),
+                bandwidth_bps: stats.bandwidth_bps_estimate.load(Ordering::Relaxed),
             });
             last_position_emit = Instant::now();
         }
@@ -1075,7 +1075,7 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
                     stats.int_42_58.load(Ordering::Relaxed),
                     stats.int_gt58.load(Ordering::Relaxed),
                 ],
-                bandwidth_bps: stats.bandwidth_bps_ewma.load(Ordering::Relaxed),
+                bandwidth_bps: stats.bandwidth_bps_estimate.load(Ordering::Relaxed),
             });
 
             // HEALTH heartbeat: a single warn line per second WHEN something

@@ -10,8 +10,8 @@ use crate::manifest::{
 use crate::net::{HttpClient, RequestKind};
 use crate::parsers::mp4::{parse_sidx, SidxBox};
 use crate::tracks::audio::{AudioAdaptation, AudioRepresentation};
-use crate::tracks::text::{TextAdaptation, TextRepresenation};
-use crate::tracks::video::{VideoAdaptation, VideoRepresenation};
+use crate::tracks::text::{TextAdaptation, TextRepresentation};
+use crate::tracks::video::{VideoAdaptation, VideoRepresentation};
 use crate::utils::time::iso_to_std_duration;
 
 use futures_util::stream::{self, StreamExt, TryStreamExt};
@@ -127,7 +127,7 @@ impl Tracks {
         representation: &Representation,
         adaptation_block: Option<&str>,
         http: &HttpClient,
-    ) -> Result<VideoRepresenation, Box<dyn Error>> {
+    ) -> Result<VideoRepresentation, Box<dyn Error>> {
         let codecs = match &representation.codecs {
             Some(value) => value.to_string(),
             None => {
@@ -253,7 +253,7 @@ impl Tracks {
             }
         }
 
-        let video_representation = VideoRepresenation {
+        let video_representation = VideoRepresentation {
             id: representation.id,
             base_url: url_base,
             file_url,
@@ -487,7 +487,7 @@ impl Tracks {
                 async move { fut.await.map_err(|e| e.to_string()) }
             })
             .collect();
-        let video_representations: Vec<VideoRepresenation> = stream::iter(rep_futs)
+        let video_representations: Vec<VideoRepresentation> = stream::iter(rep_futs)
         .buffered(PREPARE_REP_CONCURRENCY)
         .try_collect()
         .await
@@ -654,7 +654,7 @@ impl Tracks {
                 }
             }
 
-            Ok::<TextRepresenation, Box<dyn Error>>(TextRepresenation {
+            Ok::<TextRepresentation, Box<dyn Error>>(TextRepresentation {
                 id: representation.id,
                 codecs: representation.codecs.clone().unwrap_or_default(),
                 mime_type: representation.mime_type.clone(),
@@ -671,7 +671,7 @@ impl Tracks {
         };
             async move { fut.await.map_err(|e| e.to_string()) }
         }).collect();
-        let text_representations: Vec<TextRepresenation> = stream::iter(text_futs)
+        let text_representations: Vec<TextRepresentation> = stream::iter(text_futs)
         .buffered(PREPARE_REP_CONCURRENCY)
         .try_collect()
         .await
@@ -953,8 +953,8 @@ mod tests {
             .expect("stub segment")
     }
 
-    fn rep(id: u32, bandwidth: u64, codecs: &str, w: u32, h: u32) -> VideoRepresenation {
-        VideoRepresenation {
+    fn rep(id: u32, bandwidth: u64, codecs: &str, w: u32, h: u32) -> VideoRepresentation {
+        VideoRepresentation {
             id,
             base_url: String::new(),
             file_url: String::new(),
@@ -977,7 +977,7 @@ mod tests {
         max_w: u32,
         max_h: u32,
         frame_rate: &str,
-        reps: Vec<VideoRepresenation>,
+        reps: Vec<VideoRepresentation>,
     ) -> VideoAdaptation {
         VideoAdaptation {
             id,
