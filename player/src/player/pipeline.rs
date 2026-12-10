@@ -59,11 +59,10 @@ impl VideoPrefetch {
     /// that will actually play comes from here, and OLD may have fetched
     /// seconds further ahead in a representation nobody will see again.
     ///
-    /// Without this the gauge froze at the swap and then decayed with real
-    /// time - reading ~0.2 s (just the decoded-frame cushion) about half a
-    /// minute later. That is not cosmetic: the ABR engine gates up-switches on
-    /// it (`MIN_UPSWITCH_BUFFER_MS`), so quality got stuck down after the
-    /// first automatic switch, and consumers' buffer indicators read empty.
+    /// Left to OLD, the gauge would stand at the swap and decay with real
+    /// time to the decoded-frame cushion (~0.2 s). The ABR engine gates
+    /// up-switches on it (`abr::upswitch_min_buffer_ms`) and hosts show it as
+    /// the buffer, so both would read an empty buffer that is in fact full.
     pub(super) fn take_over_buffer_gauge(&self, stats: &StatsState) {
         let mine = self.dl_pts_ms.load(Ordering::Relaxed);
         if mine > 0 {

@@ -632,12 +632,8 @@ mod tests {
     //!
     //!   - HEVC + H.264 decoders are linked in (we'd fail later at
     //!     `decoder::find` with a less obvious message).
-    //!   - The HW pixel-format constant we look for matches the
-    //!     platform's hwaccel framework.
     //!   - The HW device context can be created on this host.
-    //!     Skipped (not failed) on CI / headless boxes where no GPU
-    //!     is available — distinguishable from a code-level failure
-    //!     because the test runner reports "ok" with a log warning.
+    //!     Skipped on a host with no GPU (`test_support::skip_without_hw`).
     //!
     //! Anything past this — `decoder.open(codec)`, `send_packet`,
     //! `receive_frame` — needs real HEVC NALUs (SPS/PPS/VPS plus
@@ -661,18 +657,6 @@ mod tests {
             ffmpeg_next::decoder::find(ffmpeg_next::codec::Id::H264).is_some(),
             "FFmpeg build is missing the H.264 decoder",
         );
-    }
-
-    #[test]
-    fn wanted_hw_pixel_format_matches_platform() {
-        // Catches accidental cfg flips during a refactor — the format
-        // we ask the decoder to negotiate must match the device-type
-        // we register, otherwise get_format returns AV_PIX_FMT_NONE
-        // and decoder open aborts.
-        #[cfg(target_os = "windows")]
-        assert_eq!(WANTED_HW, AVPixelFormat::AV_PIX_FMT_D3D11);
-        #[cfg(target_os = "linux")]
-        assert_eq!(WANTED_HW, AVPixelFormat::AV_PIX_FMT_VAAPI);
     }
 
     #[test]

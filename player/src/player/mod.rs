@@ -3744,7 +3744,7 @@ hi
         );
         assert!(
             pf.track_dl.load(Ordering::Relaxed),
-            "NEW must keep the gauge moving from here - leaving it false is what              froze buffered_ahead_secs after the first ABR switch and, through              MIN_UPSWITCH_BUFFER_MS, stuck quality down"
+            "NEW must keep the buffer gauge moving: with it false, buffered_ahead_secs froze after the first ABR switch and the up-switch buffer gate kept quality down"
         );
     }
     // ---- parallel CENC decrypt ----------------------------------------------

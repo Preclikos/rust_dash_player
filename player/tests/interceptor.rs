@@ -54,15 +54,36 @@ impl RequestInterceptor for RecordingInterceptor {
     }
 }
 
+/// One-shot HTTP server on 127.0.0.1: answers the first request with
+/// `200 ok` and hands back the raw request it received.
+fn one_shot_server() -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let mut req = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = sock.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            req.extend_from_slice(&buf[..n]);
+        }
+        sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok").unwrap();
+        String::from_utf8_lossy(&req).into_owned()
+    });
+    (format!("http://{addr}"), handle)
+}
+
 #[tokio::test]
-async fn interceptor_runs_for_every_request() {
+async fn interceptor_rewrites_the_url_and_adds_headers() {
+    let (base, server) = one_shot_server();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let interceptor = Arc::new(RecordingInterceptor {
         seen: Arc::clone(&seen),
-        // Point every request at httpbin which is widely available; if
-        // the test environment has no network the request will fail and
-        // we'll still observe the interceptor invocation via `seen`.
-        rewrite_to: Some("https://httpbin.org/status/200".into()),
+        rewrite_to: Some(format!("{base}/rewritten/manifest.mpd")),
         add_headers: vec![("X-Test".into(), "yes".into())],
         fail_on_call: None,
         call_count: AtomicUsize::new(0),
@@ -70,20 +91,20 @@ async fn interceptor_runs_for_every_request() {
 
     let http = HttpClient::new();
     http.set_interceptor(interceptor);
-
-    // Doesn't matter if the network is unreachable — we only assert on
-    // what the interceptor saw.
-    let _ = http
-        .get(
-            "https://example.invalid/manifest.mpd".to_string(),
-            RequestKind::Manifest,
-        )
-        .await;
+    let body = http
+        .get_text("https://example.invalid/manifest.mpd".to_string(), RequestKind::Manifest)
+        .await
+        .expect("the rewritten request reaches the local server");
+    assert_eq!(body, "ok");
 
     let calls = seen.lock().unwrap().clone();
     assert_eq!(calls.len(), 1, "interceptor should fire exactly once");
     assert_eq!(calls[0].0, "https://example.invalid/manifest.mpd");
     assert_eq!(calls[0].1, RequestKind::Manifest);
+
+    let request = server.join().unwrap();
+    assert!(request.starts_with("GET /rewritten/manifest.mpd "), "{request}");
+    assert!(request.to_ascii_lowercase().contains("x-test: yes"), "{request}");
 }
 
 #[tokio::test]

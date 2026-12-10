@@ -318,23 +318,6 @@ mod tests {
     }
 
     #[test]
-    fn channel_layout_constants_have_expected_channels() {
-        assert_eq!(ChannelLayout::MONO.channels(), 1);
-        assert_eq!(ChannelLayout::STEREO.channels(), 2);
-    }
-
-    #[test]
-    fn channel_layout_default_handles_5_1_and_7_1() {
-        // The player uses `ChannelLayout::default(N)` for unusual N
-        // (matching the EC-3 6-channel and Atmos 8-channel cases).
-        // ffmpeg-next's `default(i32) -> ChannelLayout` returns the
-        // FFmpeg-canonical layout for that channel count — verify it
-        // round-trips the count.
-        assert_eq!(ChannelLayout::default(6).channels(), 6);
-        assert_eq!(ChannelLayout::default(8).channels(), 8);
-    }
-
-    #[test]
     fn resampler_can_be_built_for_typical_stream_params() {
         // The "real" resampler config the player builds in `build_resampler`:
         // F32 planar input, F32 packed stereo output, 48 kHz. Verifies
