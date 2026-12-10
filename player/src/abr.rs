@@ -24,6 +24,8 @@
 //! made an explicit choice, stick with it until they re-enable ABR".
 //! Re-arm ABR with another `set_abr_strategy(BandwidthEwma { .. })`.
 
+use std::time::Duration;
+
 use crate::tracks::video::VideoRepresenation;
 
 /// Configures how the player picks among the video representations in the
@@ -175,6 +177,319 @@ pub fn pick_representation(
         }
     }
     Some(pick)
+}
+
+// ---------------------------------------------------------------------------
+// Throughput estimate
+// ---------------------------------------------------------------------------
+
+/// Exponentially weighted moving average weighted by time, not by sample
+/// count (Shaka Player `ewma.js`): a sample's weight is how long its download
+/// took, so a segment that crawled for 6 s outweighs one that took 0.2 s.
+#[derive(Clone, Copy, Debug)]
+struct Ewma {
+    alpha: f64,
+    estimate: f64,
+    total_weight: f64,
+}
+
+impl Ewma {
+    fn with_half_life(secs: f64) -> Self {
+        Self { alpha: (0.5f64.ln() / secs).exp(), estimate: 0.0, total_weight: 0.0 }
+    }
+
+    fn sample(&mut self, weight: f64, value: f64) {
+        let a = self.alpha.powf(weight);
+        let next = value * (1.0 - a) + a * self.estimate;
+        if next.is_finite() {
+            self.estimate = next;
+            self.total_weight += weight;
+        }
+    }
+
+    /// Zero-factor corrected: the average starts at 0, which would bias the
+    /// first estimates low.
+    fn get(&self) -> f64 {
+        let zero_factor = 1.0 - self.alpha.powf(self.total_weight);
+        if zero_factor <= 0.0 {
+            0.0
+        } else {
+            self.estimate / zero_factor
+        }
+    }
+}
+
+/// Segment-download throughput estimate the ABR decides on (Shaka Player's
+/// `EwmaBandwidthEstimator`): a fast (2 s half-life) and a slow (5 s)
+/// time-weighted average, and the estimate is the LOWER of the two. A drop
+/// reaches the estimate within a segment or two through the fast average; a
+/// rise has to last long enough to lift the slow one as well. That asymmetry
+/// is what keeps a fluctuating link from walking the ladder up on every
+/// short good spell.
+///
+/// Fed by VIDEO segments only. An audio segment (~130 KiB) is over in one
+/// round trip, so its rate measures latency, not the link, and it downloads
+/// side by side with video, so each of the two saw only part of the link.
+/// The old per-sample average gave such a sample the same weight as a 10 MB
+/// video segment, and the estimate swung with whichever track happened to
+/// finish last.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BandwidthEstimator {
+    fast: Ewma,
+    slow: Ewma,
+}
+
+impl Default for BandwidthEstimator {
+    fn default() -> Self {
+        Self { fast: Ewma::with_half_life(2.0), slow: Ewma::with_half_life(5.0) }
+    }
+}
+
+impl BandwidthEstimator {
+    /// Shaka `minBytes`: below this a download is a round trip, not a rate.
+    pub(crate) const MIN_SAMPLE_BYTES: usize = 16_000;
+
+    /// One finished download. Returns the new estimate in bits per second,
+    /// or `None` when the sample was too small to count.
+    pub(crate) fn sample(&mut self, bytes: usize, elapsed: std::time::Duration) -> Option<u64> {
+        let secs = elapsed.as_secs_f64();
+        if bytes < Self::MIN_SAMPLE_BYTES || secs <= 0.0 {
+            return None;
+        }
+        // A download that "took" under a millisecond is a cache hit or a
+        // clock artefact; clamp so it cannot claim terabits.
+        let secs = secs.max(0.001);
+        let bps = bytes as f64 * 8.0 / secs;
+        self.fast.sample(secs, bps);
+        self.slow.sample(secs, bps);
+        Some(self.estimate())
+    }
+
+    pub(crate) fn estimate(&self) -> u64 {
+        self.fast.get().min(self.slow.get()).max(0.0) as u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Switch decision
+// ---------------------------------------------------------------------------
+
+/// Shaka Player `abr.switchInterval`: the least time between two choices,
+/// measured from the last switch or pipeline (re)start.
+pub(crate) const SWITCH_INTERVAL: Duration = Duration::from_secs(8);
+
+/// A down-switch waits while the buffer would last this long even at the
+/// current estimate (see [`buffer_carries_rung`]).
+pub(crate) const DOWN_HOLD_HORIZON_MS: i64 = 30_000;
+
+/// Buffer an up-switch needs (ExoPlayer `minDurationForQualityIncreaseMs`).
+/// The switch keeps the buffer, so this is only the cushion that must exist
+/// before quality goes up at all (a cold start, right after a seek).
+pub(crate) fn upswitch_min_buffer_ms(_target_ms: i64) -> i64 {
+    4_000
+}
+
+/// Below this much buffer a wanted down-switch is urgent: it no longer waits
+/// for the switch interval, and the buffer is no longer trusted to carry the
+/// current rung. A quarter of the target, 4-8 s.
+pub(crate) fn down_floor_ms(target_ms: i64) -> i64 {
+    (target_ms / 4).clamp(4_000, 8_000)
+}
+
+/// Whether the buffer can carry the rung being played through a dip.
+///
+/// At an estimate `r` times the rung's bitrate, the buffer drains at
+/// `1 - r` seconds per second, so it lasts `ahead / (1 - r)`. While that is
+/// at least [`DOWN_HOLD_HORIZON_MS`] (and the buffer is above the down floor)
+/// the dip is the buffer's job, not a reason to drop quality. A full 30 s
+/// buffer rides out a dip to 70 % of the rung until it is down to ~9 s; a
+/// collapse to 10 % switches at once. This is what stops a link that wobbles
+/// around a rung from switching down and back up every few seconds: the old
+/// rule switched down the moment the estimate dipped, with 30 s in the bank.
+pub(crate) fn buffer_carries_rung(current_bps: u64, estimate_bps: u64, ahead_ms: i64, target_ms: i64) -> bool {
+    if ahead_ms < down_floor_ms(target_ms) || current_bps == 0 {
+        return false;
+    }
+    let r = estimate_bps as f64 / current_bps as f64;
+    if r >= 1.0 {
+        return true;
+    }
+    ahead_ms as f64 / (1.0 - r) >= DOWN_HOLD_HORIZON_MS as f64
+}
+
+/// Least buffer an up-switch keeps when it splices early (see
+/// [`upswitch_keep_ms`]).
+pub(crate) const UP_KEEP_MS: i64 = 20_000;
+/// Estimate over the new rung's bitrate an early splice requires: the
+/// default up-switch safety factor, also when the host lowers its own.
+pub(crate) const UP_KEEP_RATIO: f64 = 1.43;
+
+/// Where an up-switch splices: `Some(keep)` = NEW takes over `keep` ms ahead
+/// of the playhead and the lower-quality media past it is fetched again at
+/// the new rung; `None` = at the end of the buffer.
+///
+/// Splicing at the end of the buffer never re-downloads anything, but after a
+/// long dip the buffer is full of the dip's quality and the better picture
+/// shows only once all of it has played (up to 30 s). When the link carries
+/// the new rung with a wide margin, part of that buffer is cheap to replace:
+/// with the estimate at `r` times the rung, the buffer grows by `r - 1`
+/// seconds a second from `keep` on. `keep` stays the cushion for a link that
+/// collapses right after the switch, and never less than three times NEW's
+/// first segment takes to download. Not worth it for less than two segments
+/// of gain.
+pub(crate) fn upswitch_keep_ms(ahead_ms: i64, segment_ms: i64, new_bps: u64, estimate_bps: u64) -> Option<i64> {
+    upswitch_keep_with(UP_KEEP_MS, UP_KEEP_RATIO, ahead_ms, segment_ms, new_bps, estimate_bps)
+}
+
+fn upswitch_keep_with(
+    min_keep_ms: i64,
+    ratio: f64,
+    ahead_ms: i64,
+    segment_ms: i64,
+    new_bps: u64,
+    estimate_bps: u64,
+) -> Option<i64> {
+    if new_bps == 0 || segment_ms <= 0 || (estimate_bps as f64) < new_bps as f64 * ratio {
+        return None;
+    }
+    let first_segment_ms = (segment_ms as f64 * new_bps as f64 / estimate_bps as f64) as i64;
+    let keep = min_keep_ms.max(3 * first_segment_ms);
+    (ahead_ms - keep >= 2 * segment_ms).then_some(keep)
+}
+
+/// Up-switch back-off after flapping.
+///
+/// An up-switch that is followed by a down-switch within [`Self::FLAP_WINDOW`]
+/// was a mistake the link will likely repeat (a Wi-Fi that is good for 20 s
+/// and bad for 20 s). Each such reversal doubles the time after a
+/// down-switch before the ladder may be climbed again, from
+/// [`Self::BASE_HOLD`] up to [`Self::MAX_HOLD`]; an up-switch that survives
+/// the window resets it. Times are offsets from an arbitrary epoch so the
+/// rule is testable without a clock.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UpSwitchBackoff {
+    hold: Duration,
+    last_down: Option<Duration>,
+    last_up: Option<Duration>,
+}
+
+impl Default for UpSwitchBackoff {
+    fn default() -> Self {
+        Self { hold: Self::BASE_HOLD, last_down: None, last_up: None }
+    }
+}
+
+impl UpSwitchBackoff {
+    pub(crate) const BASE_HOLD: Duration = Duration::from_secs(15);
+    pub(crate) const MAX_HOLD: Duration = Duration::from_secs(120);
+    pub(crate) const FLAP_WINDOW: Duration = Duration::from_secs(60);
+
+    pub(crate) fn record(&mut self, up: bool, now: Duration) {
+        if up {
+            self.last_up = Some(now);
+        } else {
+            let reversed = self.last_up.is_some_and(|u| now.saturating_sub(u) < Self::FLAP_WINDOW);
+            if reversed {
+                self.hold = (self.hold * 2).min(Self::MAX_HOLD);
+            }
+            self.last_down = Some(now);
+        }
+    }
+
+    /// Whether an up-switch is allowed at `now`.
+    pub(crate) fn allows_up(&mut self, now: Duration) -> bool {
+        // An up-switch that held for the whole window: the link is fine
+        // again, forget the earlier flapping.
+        if let Some(u) = self.last_up {
+            let after_last_down = self.last_down.is_none_or(|d| u > d);
+            if after_last_down && now.saturating_sub(u) >= Self::FLAP_WINDOW {
+                self.hold = Self::BASE_HOLD;
+            }
+        }
+        self.last_down.is_none_or(|d| now.saturating_sub(d) >= self.hold)
+    }
+
+    /// Current wait after a down-switch (for logs).
+    pub(crate) fn hold(&self) -> Duration {
+        self.hold
+    }
+}
+
+/// Everything one ABR decision looks at.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AbrInput<'a> {
+    /// Bitrates of the eligible rungs, any order.
+    pub bandwidths_bps: &'a [u64],
+    /// Index (into `bandwidths_bps`) of the rung being played; `None` when
+    /// it is not among the eligible rungs (a profile change, a pixel cap).
+    pub current: Option<usize>,
+    /// Bitrate of the rung being played, eligible or not.
+    pub current_bps: u64,
+    pub estimate_bps: u64,
+    pub safety_factor: f32,
+    /// Downloaded media ahead of the playhead.
+    pub buffer_ahead_ms: i64,
+    /// What the buffer fills to (the configured target, or less when the
+    /// byte cap is the tighter limit at this bitrate).
+    pub buffer_target_ms: i64,
+    /// Since the last switch or pipeline (re)start; `None` = no limit.
+    pub since_last_switch: Option<Duration>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AbrDecision {
+    Stay,
+    Switch { to: usize, up: bool },
+    /// A switch is wanted but not now; why, for the debug log.
+    Deferred { to: usize, why: &'static str },
+}
+
+/// One ABR decision: [`pick_representation`] for the rung the estimate asks
+/// for, then the gates that keep a fluctuating link from flapping:
+/// - up: the switch interval, a buffer of [`upswitch_min_buffer_ms`], and
+///   the [`UpSwitchBackoff`] after a reversed up-switch;
+/// - down: held while [`buffer_carries_rung`]; the switch interval applies
+///   only while the buffer is above [`down_floor_ms`] — below it the
+///   down-switch is urgent and goes at once.
+pub(crate) fn decide(input: &AbrInput, backoff: &mut UpSwitchBackoff, now: Duration) -> AbrDecision {
+    let Some(pick) = pick_representation(input.bandwidths_bps, input.estimate_bps, input.safety_factor, input.current)
+    else {
+        return AbrDecision::Stay;
+    };
+    let Some(cur) = input.current.filter(|&c| c < input.bandwidths_bps.len()) else {
+        // The rung being played is no longer eligible: leave it, only
+        // minding the buffer when that means going up.
+        let up = input.bandwidths_bps[pick] > input.current_bps;
+        if up && input.buffer_ahead_ms < upswitch_min_buffer_ms(input.buffer_target_ms) {
+            return AbrDecision::Deferred { to: pick, why: "buffer too thin to go up" };
+        }
+        return AbrDecision::Switch { to: pick, up };
+    };
+    if pick == cur {
+        return AbrDecision::Stay;
+    }
+    let cur_bw = input.bandwidths_bps[cur];
+    let up = input.bandwidths_bps[pick] > cur_bw;
+    let in_interval = input.since_last_switch.is_some_and(|t| t < SWITCH_INTERVAL);
+    if up {
+        if in_interval {
+            return AbrDecision::Deferred { to: pick, why: "switch interval" };
+        }
+        if input.buffer_ahead_ms < upswitch_min_buffer_ms(input.buffer_target_ms) {
+            return AbrDecision::Deferred { to: pick, why: "buffer too thin to go up" };
+        }
+        if !backoff.allows_up(now) {
+            return AbrDecision::Deferred { to: pick, why: "up-switch back-off after flapping" };
+        }
+        return AbrDecision::Switch { to: pick, up: true };
+    }
+    if buffer_carries_rung(cur_bw, input.estimate_bps, input.buffer_ahead_ms, input.buffer_target_ms) {
+        return AbrDecision::Deferred { to: pick, why: "buffer carries the dip" };
+    }
+    if in_interval && input.buffer_ahead_ms >= down_floor_ms(input.buffer_target_ms) {
+        return AbrDecision::Deferred { to: pick, why: "switch interval" };
+    }
+    AbrDecision::Switch { to: pick, up: false }
 }
 
 /// Decoder-overload detector behind the ABR pixel cap.
@@ -345,6 +660,559 @@ mod tests {
         // → stays on 8 Mbps; a real recovery to 20 Mbps takes 14 Mbps.
         assert_eq!(pick_representation(&bw, 10_894_718, 1.25, Some(0)), Some(0));
         assert_eq!(pick_representation(&bw, 20_000_000, 1.25, Some(0)), Some(1));
+    }
+
+    // ---- throughput estimate ----
+
+    fn mbps(x: f64) -> u64 {
+        (x * 1_000_000.0) as u64
+    }
+
+    /// `bytes` downloaded at `rate_mbps`.
+    fn dl(e: &mut BandwidthEstimator, bytes: usize, rate_mbps: f64) -> Option<u64> {
+        e.sample(bytes, Duration::from_secs_f64(bytes as f64 * 8.0 / (rate_mbps * 1e6)))
+    }
+
+    #[test]
+    fn estimate_starts_at_the_first_sample() {
+        let mut e = BandwidthEstimator::default();
+        let est = dl(&mut e, 2_000_000, 8.0).unwrap();
+        assert!((est as f64 - 8e6).abs() < 1e3, "{est}");
+    }
+
+    #[test]
+    fn tiny_and_zero_samples_do_not_count() {
+        let mut e = BandwidthEstimator::default();
+        dl(&mut e, 2_000_000, 8.0);
+        assert_eq!(e.sample(10_000, Duration::from_millis(80)), None, "a round trip, not a rate");
+        assert_eq!(e.sample(1_000_000, Duration::ZERO), None);
+        assert!((e.estimate() as f64 - 8e6).abs() < 1e3);
+    }
+
+    #[test]
+    fn a_drop_lands_fast_a_rise_slowly() {
+        let mut e = BandwidthEstimator::default();
+        for _ in 0..10 {
+            dl(&mut e, 3_000_000, 20.0); // 1.2 s each
+        }
+        // One segment at a third of the rate (3.6 s download) pulls the
+        // estimate most of the way down through the fast average.
+        let after_drop = dl(&mut e, 3_000_000, 6.0).unwrap();
+        assert!(after_drop < mbps(10.0), "{after_drop}");
+        // Back at 20 Mbps: one good segment does not undo it - the slow
+        // average still remembers the dip.
+        let after_one_good = dl(&mut e, 3_000_000, 20.0).unwrap();
+        assert!(after_one_good < mbps(15.0), "{after_one_good}");
+        for _ in 0..8 {
+            dl(&mut e, 3_000_000, 20.0);
+        }
+        assert!(e.estimate() > mbps(18.0), "recovers on a lasting rise: {}", e.estimate());
+    }
+
+    #[test]
+    fn a_slow_download_outweighs_a_fast_one() {
+        // Same bytes: 0.4 s at 40 Mbps vs 4 s at 4 Mbps. Weighted by time,
+        // the estimate sits near the slow one (a per-sample average would
+        // say 22 Mbps).
+        let mut e = BandwidthEstimator::default();
+        dl(&mut e, 2_000_000, 40.0);
+        dl(&mut e, 2_000_000, 4.0);
+        assert!(e.estimate() < mbps(8.0), "{}", e.estimate());
+    }
+
+    // ---- decision gates ----
+
+    const LADDER: [u64; 5] = [1_500_000, 3_000_000, 5_000_000, 8_000_000, 14_000_000];
+
+    fn input(current: usize, estimate_mbps: f64, ahead_s: f64, since_switch_s: f64) -> AbrInput<'static> {
+        AbrInput {
+            bandwidths_bps: &LADDER,
+            current: Some(current),
+            current_bps: LADDER[current],
+            estimate_bps: mbps(estimate_mbps),
+            safety_factor: 1.43,
+            buffer_ahead_ms: (ahead_s * 1000.0) as i64,
+            buffer_target_ms: 30_000,
+            since_last_switch: Some(Duration::from_secs_f64(since_switch_s)),
+        }
+    }
+
+    #[test]
+    fn a_full_buffer_rides_out_a_dip() {
+        let mut b = UpSwitchBackoff::default();
+        let t = Duration::from_secs(100);
+        // On 8 Mbps, the estimate dips to 6 (75 %): 28 s of buffer lasts
+        // 112 s at that rate - no switch.
+        assert!(matches!(decide(&input(3, 6.0, 28.0, 60.0), &mut b, t), AbrDecision::Deferred { .. }));
+        // Same dip with 6 s left: switch, and at once (below the floor the
+        // switch interval does not apply).
+        assert_eq!(decide(&input(3, 6.0, 6.0, 2.0), &mut b, t), AbrDecision::Switch { to: 1, up: false });
+        // A collapse to 10 % with 20 s left (lasts ~22 s): switch.
+        assert_eq!(decide(&input(3, 0.8, 20.0, 60.0), &mut b, t), AbrDecision::Switch { to: 0, up: false });
+    }
+
+    #[test]
+    fn up_needs_interval_buffer_and_no_backoff() {
+        let mut b = UpSwitchBackoff::default();
+        let t = Duration::from_secs(100);
+        // 24 Mbps fits 14 × 1.43 = 20 → wants the top rung.
+        assert!(matches!(decide(&input(3, 24.0, 20.0, 3.0), &mut b, t), AbrDecision::Deferred { why: "switch interval", .. }));
+        assert!(matches!(
+            decide(&input(3, 24.0, 3.0, 30.0), &mut b, t),
+            AbrDecision::Deferred { why: "buffer too thin to go up", .. }
+        ));
+        assert_eq!(decide(&input(3, 24.0, 20.0, 30.0), &mut b, t), AbrDecision::Switch { to: 4, up: true });
+        // Right after a down-switch: held back.
+        b.record(false, t);
+        assert!(matches!(
+            decide(&input(3, 24.0, 20.0, 30.0), &mut b, t + Duration::from_secs(10)),
+            AbrDecision::Deferred { why: "up-switch back-off after flapping", .. }
+        ));
+        assert!(matches!(decide(&input(3, 24.0, 20.0, 30.0), &mut b, t + Duration::from_secs(16)), AbrDecision::Switch { .. }));
+    }
+
+    #[test]
+    fn backoff_doubles_on_reversal_and_resets_after_a_good_spell() {
+        let s = Duration::from_secs;
+        let mut b = UpSwitchBackoff::default();
+        b.record(true, s(0));
+        b.record(false, s(20)); // reversed within the window
+        assert_eq!(b.hold(), s(30));
+        assert!(!b.allows_up(s(45)));
+        assert!(b.allows_up(s(50)));
+        b.record(true, s(50));
+        b.record(false, s(70));
+        assert_eq!(b.hold(), s(60));
+        b.record(true, s(130));
+        b.record(false, s(150));
+        assert_eq!(b.hold(), s(120));
+        b.record(true, s(270));
+        b.record(false, s(290));
+        assert_eq!(b.hold(), UpSwitchBackoff::MAX_HOLD, "capped");
+        // An up-switch that holds for a minute: forgiven.
+        b.record(true, s(410));
+        assert!(b.allows_up(s(480)));
+        assert_eq!(b.hold(), UpSwitchBackoff::BASE_HOLD);
+    }
+
+    #[test]
+    fn up_keeps_the_whole_buffer_unless_the_gain_is_worth_it() {
+        // 28 s ahead, 4 s segments, 14 Mbps rung on a 30 Mbps estimate:
+        // keep UP_KEEP_MS, re-fetch the rest at the better rung.
+        assert_eq!(upswitch_keep_ms(28_000, 4_000, 14_000_000, 30_000_000), Some(UP_KEEP_MS));
+        // Little buffer past the keep: not worth the re-download.
+        assert_eq!(upswitch_keep_ms(UP_KEEP_MS + 4_000, 4_000, 14_000_000, 30_000_000), None);
+        // The estimate barely carries the rung: everything stays.
+        assert_eq!(upswitch_keep_ms(28_000, 4_000, 14_000_000, 19_000_000), None);
+    }
+
+    // ---- network simulation: old vs new ABR ----
+    //
+    // A playhead, a download frontier and a 30 s buffer, segments of 4 s,
+    // a link whose rate follows a trace, an RTT per request and an audio
+    // segment beside every video one. A switch discards the buffer past the
+    // next segment boundary, like the supervisor's swap does. The old
+    // controller is the code this replaced: a per-sample EWMA (alpha 1/8)
+    // fed by audio and video, `pick_representation`, an 8 s switch interval
+    // for both directions and a 4 s up-switch buffer gate.
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    struct Ctrl {
+        /// The replaced estimator and decision rules.
+        old: bool,
+        /// A switch splices at the end of the buffer (`SoftSwitch::
+        /// at_buffer_end`) instead of the next boundary.
+        keep_buffer: bool,
+        /// With `keep_buffer`, an up-switch may splice earlier (`upswitch_keep`):
+        /// (least kept ms, estimate / rung ratio required).
+        up_keep: Option<(i64, f64)>,
+    }
+    const OLD: Ctrl = Ctrl { old: true, keep_buffer: false, up_keep: None };
+    /// What ships: new rules, switches at the end of the buffer, an
+    /// up-switch with a comfortable margin earlier.
+    const NEW: Ctrl = Ctrl { old: false, keep_buffer: true, up_keep: Some((UP_KEEP_MS, UP_KEEP_RATIO)) };
+
+    #[derive(Debug, Default)]
+    struct SimResult {
+        switches: u32,
+        up_down_reversals: u32,
+        stall_s: f64,
+        mean_mbps: f64,
+        wasted_mb: f64,
+        log: Vec<String>,
+    }
+
+    /// Deterministic noise in [0, 1).
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    fn simulate(ctrl: Ctrl, trace: &dyn Fn(f64) -> f64, secs: f64) -> SimResult {
+        const DT: f64 = 0.05;
+        const SEG: f64 = 4.0;
+        const TARGET: f64 = 30.0;
+        const RTT: f64 = 0.06;
+        const AUDIO_BYTES: f64 = 64_000.0;
+        let ladder = LADDER;
+        let mut res = SimResult::default();
+        let mut cur = 2usize; // the host starts in the middle
+        // Buffered segments: (media end time, rung).
+        let mut buf: std::collections::VecDeque<(f64, usize)> = Default::default();
+        let mut play = 0.0f64;
+        let mut frontier = 0.0f64;
+        let mut stalled = true;
+        // In-flight video download: (rung, bytes left, started, total bytes).
+        let mut dl: Option<(usize, f64, f64, f64)> = None;
+        let mut est = BandwidthEstimator::default();
+        let mut old_ewma = 0u64;
+        let mut total_bytes = 0u64;
+        let mut backoff = UpSwitchBackoff::default();
+        let mut last_switch: Option<f64> = None;
+        let mut last_dir_up: Option<bool> = None;
+        let mut played_bits = 0.0;
+        let mut played_s = 0.0;
+        let mut t = 0.0;
+        let mut next_tick = 1.0;
+        let old_sample = |ewma: &mut u64, bytes: f64, secs: f64| {
+            let bps = (bytes * 8.0 / secs) as u64;
+            *ewma = if *ewma == 0 { bps } else { (*ewma * 7 + bps) / 8 };
+        };
+        while t < secs {
+            let rate = trace(t);
+            // Download.
+            if dl.is_none() && frontier - play < TARGET {
+                let bytes = ladder[cur] as f64 * SEG / 8.0;
+                dl = Some((cur, bytes, t, bytes));
+            }
+            if let Some((rung, left, started, total)) = dl.as_mut() {
+                if t - *started >= RTT {
+                    *left -= rate * DT / 8.0;
+                }
+                if *left <= 0.0 {
+                    let elapsed = t - *started;
+                    frontier += SEG;
+                    buf.push_back((frontier, *rung));
+                    total_bytes += *total as u64;
+                    match ctrl {
+                        _ if !ctrl.old => {
+                            est.sample(*total as usize, Duration::from_secs_f64(elapsed));
+                        }
+                        _ => {
+                            old_sample(&mut old_ewma, *total, elapsed);
+                            // The audio segment that went down beside it.
+                            old_sample(&mut old_ewma, AUDIO_BYTES, RTT + AUDIO_BYTES * 8.0 / rate.max(1.0));
+                        }
+                    }
+                    dl = None;
+                }
+            }
+            // Playback.
+            let ahead = frontier - play;
+            if stalled && ahead >= 2.0 {
+                stalled = false;
+            }
+            if !stalled && ahead <= 0.0 {
+                stalled = true;
+            }
+            if stalled {
+                if t > 1.0 {
+                    res.stall_s += DT;
+                }
+            } else {
+                play += DT;
+                while buf.front().is_some_and(|&(end, _)| end <= play) {
+                    buf.pop_front();
+                }
+                if let Some(&(_, rung)) = buf.front() {
+                    played_bits += ladder[rung] as f64 * DT;
+                    played_s += DT;
+                }
+            }
+            // ABR tick, 1 Hz.
+            if stalled && t > 1.0 && (t / DT).round() as u64 % 20 == 0 {
+                res.log.push(format!("t={t:6.1} stalled, link {:5.2}", rate / 1e6));
+            }
+            if t >= next_tick {
+                next_tick += 1.0;
+                let ahead_ms = ((frontier - play) * 1000.0) as i64;
+                let since = last_switch.map(|s| Duration::from_secs_f64(t - s));
+                let switch_to = if total_bytes < 128_000 {
+                    None
+                } else {
+                    match ctrl {
+                        _ if !ctrl.old => {
+                            let inp = AbrInput {
+                                bandwidths_bps: &ladder,
+                                current: Some(cur),
+                                current_bps: ladder[cur],
+                                estimate_bps: est.estimate(),
+                                safety_factor: 1.43,
+                                buffer_ahead_ms: ahead_ms,
+                                buffer_target_ms: (TARGET * 1000.0) as i64,
+                                since_last_switch: since,
+                            };
+                            match decide(&inp, &mut backoff, Duration::from_secs_f64(t)) {
+                                AbrDecision::Switch { to, up } => {
+                                    backoff.record(up, Duration::from_secs_f64(t));
+                                    Some(to)
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => {
+                            let pick = pick_representation(&ladder, old_ewma, 1.43, Some(cur)).unwrap();
+                            let interval_ok = since.is_none_or(|s| s >= SWITCH_INTERVAL);
+                            let up_ok = ladder[pick] < ladder[cur] || ahead_ms >= 4_000;
+                            (pick != cur && interval_ok && up_ok).then_some(pick)
+                        }
+                    }
+                };
+                if let Some(to) = switch_to {
+                    let up = ladder[to] > ladder[cur];
+                    if last_dir_up.is_some_and(|was_up| was_up != up) {
+                        res.up_down_reversals += 1;
+                    }
+                    last_dir_up = Some(up);
+                    res.switches += 1;
+                    let est_now = match ctrl {
+                        _ if !ctrl.old => est.estimate(),
+                        _ => old_ewma,
+                    };
+                    // Discard everything past the next boundary; an
+                    // up-switch takes the one after when NEW's first
+                    // segment cannot be there in time (supervisor "lead").
+                    let mut boundary = ((play / SEG).floor() + 1.0) * SEG;
+                    if up {
+                        let need = (ladder[to] as f64 * SEG / est_now.max(1) as f64) * 1.3;
+                        if boundary - play < need {
+                            boundary += SEG;
+                        }
+                    }
+                    if ctrl.keep_buffer {
+                        boundary = f64::INFINITY;
+                        if let (true, Some((keep_ms, ratio))) = (up, ctrl.up_keep) {
+                            let ahead_ms = ((frontier - play) * 1000.0) as i64;
+                            if let Some(k) = upswitch_keep_with(
+                                keep_ms,
+                                ratio,
+                                ahead_ms,
+                                (SEG * 1000.0) as i64,
+                                ladder[to],
+                                est_now,
+                            ) {
+                                // The first segment that starts at or after it.
+                                boundary = ((play + k as f64 / 1000.0) / SEG).ceil() * SEG;
+                            }
+                        }
+                    }
+                    boundary = boundary.min(frontier.max(play));
+                    res.log.push(format!(
+                        "t={t:6.1} {} -> {} est {:5.2} link {:5.2} ahead {:4.1}s",
+                        ladder[cur] / 100_000,
+                        ladder[to] / 100_000,
+                        est_now as f64 / 1e6,
+                        rate / 1e6,
+                        frontier - play
+                    ));
+                    while buf.back().is_some_and(|&(end, _)| end > boundary) {
+                        let (_, rung) = buf.pop_back().unwrap();
+                        res.wasted_mb += ladder[rung] as f64 * SEG / 8e6;
+                    }
+                    if boundary < frontier {
+                        if let Some((_, left, _, total)) = dl.take() {
+                            res.wasted_mb += (total - left.max(0.0)) / 1e6;
+                        }
+                    }
+                    frontier = frontier.min(boundary);
+                    cur = to;
+                    last_switch = Some(t);
+                }
+            }
+            t += DT;
+        }
+        res.mean_mbps = played_bits / played_s.max(1.0) / 1e6;
+        res
+    }
+
+    #[derive(Debug, Default)]
+    struct Totals {
+        runs: u32,
+        switches: u32,
+        reversals: u32,
+        stall_s: f64,
+        runs_with_stall: u32,
+        mean_mbps: f64,
+        wasted_mb: f64,
+    }
+
+    impl Totals {
+        fn add(&mut self, r: &SimResult) {
+            self.runs += 1;
+            self.switches += r.switches;
+            self.reversals += r.up_down_reversals;
+            self.stall_s += r.stall_s;
+            self.runs_with_stall += (r.stall_s > 0.5) as u32;
+            self.mean_mbps += r.mean_mbps;
+            self.wasted_mb += r.wasted_mb;
+        }
+    }
+
+    const SEEDS: u64 = 20;
+
+    /// Every variant over `SEEDS` noise seeds of one scenario; returns the
+    /// totals of the old controller and of the shipped one.
+    fn compare(name: &str, scenario: &dyn Fn(u64) -> Box<dyn Fn(f64) -> f64>, secs: f64) -> (Totals, Totals, Totals) {
+        let variants = [
+            ("old", OLD),
+            ("new", NEW),
+            // The new rules alone, still splicing at the next boundary: on
+            // their own they trade switches for stalls.
+            ("new rules, old splice", Ctrl { keep_buffer: false, ..NEW }),
+            // Every switch at the end of the buffer, up-switches too.
+            ("all at buffer end", Ctrl { up_keep: None, ..NEW }),
+        ];
+        let verbose = std::env::var("ABR_SIM_LOG").is_ok();
+        let mut out = Vec::new();
+        for (n, c) in variants {
+            let mut tot = Totals::default();
+            for seed in 1..=SEEDS {
+                let trace = scenario(seed);
+                let r = simulate(c, &*trace, secs);
+                if verbose && seed == 1 {
+                    println!("{name} {n} seed 1:");
+                    for l in &r.log {
+                        println!("    {l}");
+                    }
+                }
+                tot.add(&r);
+            }
+            println!(
+                "{name:12} {n:22} switches {:4} reversals {:4} stall {:6.1}s (runs {:2}/{}) mean {:5.2} Mb/s wasted {:7.0} MB",
+                tot.switches,
+                tot.reversals,
+                tot.stall_s,
+                tot.runs_with_stall,
+                tot.runs,
+                tot.mean_mbps / tot.runs as f64,
+                tot.wasted_mb
+            );
+            out.push(tot);
+        }
+        // old, new, (new rules, old splice), all at buffer end
+        let mut it = out.into_iter();
+        let (old, new) = (it.next().unwrap(), it.next().unwrap());
+        (old, new, it.nth(1).unwrap())
+    }
+
+    fn noise(seed: u64, lo: f64, hi: f64) -> Vec<f64> {
+        let mut l = Lcg(seed);
+        (0..4000).map(|_| lo + (hi - lo) * l.next()).collect()
+    }
+
+    /// Home Wi-Fi swinging 4.5-13.5 Mbps over 25 s with ±30 % noise per
+    /// half second.
+    fn fast_wobble(seed: u64) -> Box<dyn Fn(f64) -> f64> {
+        let n = noise(seed, 0.7, 1.3);
+        let phase = seed as f64 * 3.7;
+        Box::new(move |t: f64| {
+            9e6 * (1.0 + 0.5 * (2.0 * std::f64::consts::PI * (t + phase) / 25.0).sin())
+                * n[(t * 2.0) as usize % n.len()]
+        })
+    }
+
+    /// Wi-Fi that is good (22 Mbps) and poor (7 Mbps) for half a minute at a
+    /// time: the "keeps switching back and forth" report.
+    fn slow_swings(seed: u64) -> Box<dyn Fn(f64) -> f64> {
+        let n = noise(seed, 0.8, 1.2);
+        let phase = seed as f64 * 2.3;
+        Box::new(move |t: f64| {
+            let good = ((t + phase) / 30.0) as u64 % 2 == 0;
+            (if good { 22e6 } else { 7e6 }) * n[(t * 2.0) as usize % n.len()]
+        })
+    }
+
+    /// Mobile/LTE: a random walk between 2 and 20 Mbps, a step every 2 s.
+    fn random_walk(seed: u64) -> Box<dyn Fn(f64) -> f64> {
+        let mut l = Lcg(seed * 977);
+        let mut v = 10e6f64;
+        let steps: Vec<f64> = (0..2000)
+            .map(|_| {
+                v = (v * (0.75 + 0.5 * l.next())).clamp(2e6, 20e6);
+                v
+            })
+            .collect();
+        Box::new(move |t: f64| steps[(t / 2.0) as usize % steps.len()])
+    }
+
+    /// 20 Mbps, a drop to 3 Mbps for a minute, back to 20 (±10 % noise).
+    fn drop_and_recovery(seed: u64) -> Box<dyn Fn(f64) -> f64> {
+        let n = noise(seed, 0.9, 1.1);
+        Box::new(move |t: f64| (if (120.0..180.0).contains(&t) { 3e6 } else { 20e6 }) * n[(t * 2.0) as usize % n.len()])
+    }
+
+    /// A fat link with ±10 % noise.
+    fn steady(seed: u64) -> Box<dyn Fn(f64) -> f64> {
+        let n = noise(seed, 0.9, 1.1);
+        Box::new(move |t: f64| 30e6 * n[(t * 2.0) as usize % n.len()])
+    }
+
+    // The figures each scenario printed when this landed (20 seeds, totals):
+    //
+    //                 switches     stall        mean Mb/s   discarded
+    //                 old   new    old    new   old   new   old     new
+    // slow swings     602    51    110 s   16 s  6.97  7.91  11.1 GB   88 MB
+    // random walk     100   118    124 s   24 s  2.63  3.69   842 MB  227 MB
+    // fast wobble      14    33     34 s   34 s  5.00  5.38    38 MB   43 MB
+    // drop            97   100    209 s  1.4 s  7.42  6.97   705 MB  279 MB
+    // steady           20    20      0      0  13.64 13.64     0     0
+    //
+    // "new" discards only on an early up-splice (`upswitch_keep_ms`); with
+    // every switch at the end of the buffer the means are 7.89 / 3.60 /
+    // 5.36 / 6.69 at no discard and the same stalls. The price left is in
+    // "drop": the estimate climbs back slower than the old one, so the
+    // better rung comes later after a dip.
+
+    #[test]
+    fn sim_slow_swings() {
+        let (old, new, _) = compare("slow swings", &slow_swings, 900.0);
+        assert!(new.switches * 4 <= old.switches, "old {} vs new {} switches", old.switches, new.switches);
+        assert!(new.stall_s * 3.0 <= old.stall_s, "old {:.1} vs new {:.1} s stalled", old.stall_s, new.stall_s);
+        assert!(new.wasted_mb * 20.0 <= old.wasted_mb, "old {:.0} vs new {:.0} MB discarded", old.wasted_mb, new.wasted_mb);
+    }
+
+    #[test]
+    fn sim_random_walk() {
+        let (old, new, _) = compare("random walk", &random_walk, 900.0);
+        assert!(new.stall_s * 2.0 <= old.stall_s, "old {:.1} vs new {:.1} s stalled", old.stall_s, new.stall_s);
+        assert!(new.mean_mbps >= old.mean_mbps);
+    }
+
+    #[test]
+    fn sim_fast_wobble() {
+        let (old, new, _) = compare("fast wobble", &fast_wobble, 600.0);
+        assert!(new.stall_s <= old.stall_s);
+        assert!(new.mean_mbps >= old.mean_mbps);
+    }
+
+    #[test]
+    fn sim_drop_and_recovery() {
+        let (old, new, all_at_end) = compare("drop", &drop_and_recovery, 400.0);
+        assert!(new.stall_s * 10.0 <= old.stall_s, "old {:.1} vs new {:.1} s stalled", old.stall_s, new.stall_s);
+        // The early up-splice: the better rung sooner after the dip, at no
+        // extra stall.
+        assert!(new.mean_mbps >= all_at_end.mean_mbps + 0.2, "{:.2} vs {:.2}", new.mean_mbps, all_at_end.mean_mbps);
+        assert!(new.stall_s <= all_at_end.stall_s);
+    }
+
+    #[test]
+    fn sim_steady_link_reaches_the_top() {
+        let (old, new, _) = compare("steady", &steady, 300.0);
+        assert_eq!(new.stall_s, 0.0);
+        assert!(new.mean_mbps >= old.mean_mbps * 0.98);
     }
 
     // ---- AbrVideoProfile filter tests ----

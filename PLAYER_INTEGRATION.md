@@ -407,8 +407,32 @@ Selection follows hls.js: a rung is taken UP when `bitrate × safety_factor
 `bandwidthFraction`), and the playing rung is KEPT while it still fits
 `0.95 × estimate` (`abr::ABR_STAY_FACTOR`, hls.js `abrBandWidthFactor`) —
 the hysteresis that stops an estimate hovering at a rung boundary from
-flapping every switch interval (8 s, Shaka `abr.switchInterval`). Up-switches
-also wait for 4 s of buffered media.
+flapping every switch interval (8 s, Shaka `abr.switchInterval`).
+
+What keeps a fluctuating connection from switching back and forth
+(`abr::decide`, measured in the `abr::tests::sim_*` network simulation):
+
+- **Estimate:** Shaka's two time-weighted averages (2 s and 5 s half-life),
+  the lower one counts, fed by video segments only. A drop shows within a
+  segment or two; a rise must last to lift the slow average too.
+- **The buffer rides out a dip.** A down-switch waits while the buffer would
+  last 30 s at the current estimate (a full 30 s buffer carries a dip to 70 %
+  of the rung down to ~9 s). Below a quarter of the buffer target (4-8 s) it
+  goes at once, switch interval or not.
+- **Up-switches** wait for 4 s of buffer, and after an up-switch that was
+  reversed within a minute, the next one waits 15 s after the down-switch,
+  doubling per reversal up to 2 min; an up-switch that holds a minute resets it.
+- **A switch keeps the buffer.** NEW takes over where the downloaded media
+  ends: everything already downloaded plays, OLD stops downloading, and NEW
+  downloads behind it within the same buffer budget. The new quality shows
+  once the buffer has played out (up to `BufferConfig::max_secs`). An
+  up-switch on a link that carries the new rung with the usual margin keeps
+  only 20 s of the buffer when at least two segments more are downloaded:
+  the rest is fetched again at the better rung, which then shows ~20 s
+  sooner. Leaving a
+  rung the decoder cannot keep up with, or one the profile no longer allows,
+  still splices at the next segment boundary, and so does
+  `change_video_track_soft` (test hook).
 
 Manual `change_video_track()` wins over ABR (resets strategy to
 `Manual`). DV representations whose base layer can't play (profile 5

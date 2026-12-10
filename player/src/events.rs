@@ -46,7 +46,8 @@ pub enum PlayerEvent {
         /// completed) minus the current playback PTS. The amount of media
         /// that is safe to play through if the network drops right now.
         buffered_ahead_secs: f32,
-        /// EWMA bytes/s over the last ~8 segment downloads.
+        /// Segment-download throughput estimate, bits per second (the
+        /// number the ABR engine decides on; `abr::BandwidthEstimator`).
         bandwidth_bps: u64,
     },
     /// Track selection changed (initial, user switch, or future ABR).
@@ -116,8 +117,8 @@ pub enum PlayerEvent {
         /// Render-interval histogram, ms: [<25, 25–41, 42–58, >58]. >58 =
         /// a skipped presentation slot (visible hitch).
         interval_hist: [u64; 4],
-        /// Measured segment-download throughput EWMA, bits per second (the
-        /// number the ABR engine decides on).
+        /// Segment-download throughput estimate, bits per second (the
+        /// number the ABR engine decides on; `abr::BandwidthEstimator`).
         bandwidth_bps: u64,
     },
     /// End of media reached.

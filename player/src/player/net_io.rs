@@ -33,6 +33,10 @@ pub(super) async fn download_task(
     // from new_start in parallel — no PTS overlap because the two
     // ranges are disjoint, and av_sync sees a continuous frame stream.
     soft_end_exclusive: Arc<AtomicUsize>,
+    // Segments of this track still buffered in ANOTHER pipeline ahead of the
+    // playhead, counted against this channel's capacity (see the wait
+    // below). `None` = only this pipeline's own queue counts.
+    held_elsewhere: Option<Arc<AtomicUsize>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // How long `download_task` keeps retrying a single failing
     // segment before giving up and ending the pipeline. The inner
@@ -77,6 +81,30 @@ pub(super) async fn download_task(
                 soft_end_exclusive.load(Ordering::Relaxed),
             );
             break;
+        }
+        // An ABR switch that splices at the end of OLD's buffer prefetches NEW
+        // while OLD's downloaded tail still plays. The two together are the
+        // buffer: NEW downloads only while its own queue plus OLD's remaining
+        // segments stay under the capacity, so the switch neither doubles
+        // the memory nor the media held ahead. One segment always goes
+        // through - the swap waits for it (the prime).
+        if let Some(held) = &held_elsewhere {
+            loop {
+                let queued = segment_sender.max_capacity() - segment_sender.capacity();
+                if queued == 0 || queued + held.load(Ordering::Relaxed) < segment_sender.max_capacity() {
+                    break;
+                }
+                tokio::select! {
+                    _ = crate::rt::sleep(Duration::from_millis(250)) => {}
+                    _ = stop.notified() => break,
+                }
+                if stop_flag.load(Ordering::Relaxed) || segment_sender.is_closed() {
+                    break;
+                }
+            }
+            if stop_flag.load(Ordering::Relaxed) || segment_sender.is_closed() {
+                break;
+            }
         }
         // Refill hysteresis (BufferConfig::min_secs): once the queue to the
         // decoder is full, wait until it drains below the refill mark before
@@ -730,7 +758,13 @@ pub(super) async fn download_and_queue(
             format!("segment download: {}", e).into()
         })?;
     if let Some(s) = stats {
-        update_bandwidth_ewma(&s.bandwidth_bps_ewma, dl_data.len(), dl_elapsed);
+        // Video only: see `BandwidthEstimator` on why audio skews it.
+        if matches!(track, crate::debug::Track::Video) {
+            let est = s.bandwidth_estimator.lock().unwrap().sample(dl_data.len(), dl_elapsed);
+            if let Some(bps) = est {
+                s.bandwidth_bps_ewma.store(bps, Ordering::Relaxed);
+            }
+        }
         s.bandwidth_bytes_total
             .fetch_add(dl_data.len() as u64, Ordering::Relaxed);
         // net_stall = how much SLOWER than realtime this segment downloaded.
@@ -773,26 +807,6 @@ pub(super) async fn download_and_queue(
         t.queued.store((sender.max_capacity() - sender.capacity()) as u64, Ordering::Relaxed);
     }
     Ok(())
-}
-
-/// EWMA with smoothing factor ~1/8 (last 8 samples weight equivalent). The
-/// instantaneous rate per segment is `bytes * 8 / elapsed_secs`; we fold it
-/// into the running estimate so single fast/slow segments don't whipsaw
-/// ABR. `Relaxed` is fine — readers tolerate stale-by-one values.
-pub(super) fn update_bandwidth_ewma(ewma: &AtomicU64, bytes: usize, elapsed: Duration) {
-    let secs = elapsed.as_secs_f64();
-    if secs <= 0.0 || bytes == 0 {
-        return;
-    }
-    let instant_bps = (bytes as f64 * 8.0 / secs) as u64;
-    let prev = ewma.load(Ordering::Relaxed);
-    let next = if prev == 0 {
-        instant_bps
-    } else {
-        // alpha = 1/8
-        ((prev as u128 * 7 + instant_bps as u128) / 8) as u64
-    };
-    ewma.store(next, Ordering::Relaxed);
 }
 
 /// Retries of one segment after the server refused it (4xx).

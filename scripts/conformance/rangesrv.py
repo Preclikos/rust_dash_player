@@ -1,11 +1,39 @@
 """Minimal static file server with HTTP Range support (DASH SegmentBase needs it).
 
-Usage: rangesrv.py [port] [root-dir]
+Usage: rangesrv.py [port] [root-dir] [--shape HI_KBPS:LO_KBPS:PERIOD_S]
+
+--shape throttles the whole server like one network link that alternates
+between HI and LO kbit/s every PERIOD_S seconds (starting with HI), shared by
+all connections: an ABR test bed for a fluctuating connection.
 """
-import os, re, sys
+import os, re, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-ROOT = os.path.abspath(sys.argv[2]) if len(sys.argv) > 2 else os.getcwd()
+POSITIONAL = [a for a in sys.argv[1:] if not a.startswith("--") and not re.match(r"^\d+:\d+:\d+$", a)]
+ROOT = os.path.abspath(POSITIONAL[1]) if len(POSITIONAL) > 1 else os.getcwd()
+
+SHAPE = None
+if "--shape" in sys.argv:
+    hi, lo, period = (float(x) for x in sys.argv[sys.argv.index("--shape") + 1].split(":"))
+    SHAPE = (hi * 1000 / 8, lo * 1000 / 8, period)
+T0 = time.monotonic()
+_link_lock = threading.Lock()
+_link_free_at = [T0]
+
+
+def pace(nbytes):
+    """Book `nbytes` on the shared link and sleep until they have 'passed'."""
+    if SHAPE is None:
+        return
+    hi, lo, period = SHAPE
+    with _link_lock:
+        start = max(time.monotonic(), _link_free_at[0])
+        rate = hi if int((start - T0) / period) % 2 == 0 else lo
+        _link_free_at[0] = start + nbytes / rate
+        done = _link_free_at[0]
+    delay = done - time.monotonic()
+    if delay > 0:
+        time.sleep(delay)
 
 class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -49,6 +77,7 @@ class H(BaseHTTPRequestHandler):
                 chunk = f.read(min(65536, remaining))
                 if not chunk:
                     break
+                pace(len(chunk))
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
 
@@ -56,5 +85,5 @@ class H(BaseHTTPRequestHandler):
         pass
 
 if __name__ == "__main__":
-    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8123
+    port = int(POSITIONAL[0]) if POSITIONAL else 8123
     ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()

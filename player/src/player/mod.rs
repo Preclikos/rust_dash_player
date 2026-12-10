@@ -261,9 +261,13 @@ pub(crate) struct StatsState {
     /// Wall-clock ms the download path was blocked waiting on network in
     /// the trailing second.
     net_stall_ms: AtomicU64,
-    /// EWMA of segment download throughput in bits-per-second, surfaced via
-    /// `Position.bandwidth_bps` and consumed by the ABR engine.
+    /// Segment-download throughput estimate in bits per second (the value of
+    /// `bandwidth_estimator`), surfaced via `Position.bandwidth_bps` and
+    /// consumed by the ABR engine.
     bandwidth_bps_ewma: AtomicU64,
+    /// Dual time-weighted EWMA behind `bandwidth_bps_ewma`, fed by video
+    /// segment downloads (see [`crate::abr::BandwidthEstimator`]).
+    bandwidth_estimator: StdMutex<crate::abr::BandwidthEstimator>,
     /// Total media bytes downloaded this session — the ABR engine does not
     /// trust the estimate before `ABR_MIN_TOTAL_BYTES` (Shaka's
     /// `abr.minTotalBytes`).
@@ -594,6 +598,10 @@ pub struct Player<V: VideoSink = DefaultVideoSink, A: AudioSink = AudioRenderer>
     /// Per-tick frame-drop watch behind `abr_pixel_cap`
     /// (`abr::DecodeOverloadDetector`).
     abr_decode_watch: Arc<StdMutex<crate::abr::DecodeOverloadDetector>>,
+    /// Up-switch back-off after a reversed up-switch (flapping), and the
+    /// epoch its times count from.
+    abr_backoff: Arc<StdMutex<crate::abr::UpSwitchBackoff>>,
+    abr_epoch: Instant,
     /// Representations with at least this many pixels are out of ABR's
     /// reach for the rest of this stream: the decoder was measured unable
     /// to keep up with one of them. `u64::MAX` = no cap. Reset by
@@ -603,11 +611,11 @@ pub struct Player<V: VideoSink = DefaultVideoSink, A: AudioSink = AudioRenderer>
 
     /// Watch channel the running `play()` supervisor listens on for
     /// mid-flight representation swaps. Each `play()` call installs a
-    /// fresh sender; sending `Some(repr)` triggers a soft swap (tear
-    /// down current video pipeline, spin up a new one from the next
-    /// segment after current playback PTS, audio keeps playing).
+    /// fresh sender; sending `Some(switch)` triggers a soft swap (NEW
+    /// takes over at the next segment boundary or where the downloaded
+    /// buffer ends, see `supervisor::SoftSwitch`; audio keeps playing).
     /// `None` between play() calls — the setter is a no-op then.
-    video_switch_tx: Arc<StdMutex<Option<tokio::sync::watch::Sender<Option<VideoRepresenation>>>>>,
+    video_switch_tx: Arc<StdMutex<Option<tokio::sync::watch::Sender<Option<supervisor::SoftSwitch>>>>>,
 
     /// How many seconds of media the player tries to keep buffered ahead
     /// of the renderer. Affects the segments-in-flight capacity of the
@@ -731,6 +739,8 @@ impl<V: VideoSink, A: AudioSink> Clone for Player<V, A> {
             abr_video_profile: Arc::clone(&self.abr_video_profile),
             abr_switch_at: Arc::clone(&self.abr_switch_at),
             abr_decode_watch: Arc::clone(&self.abr_decode_watch),
+            abr_backoff: Arc::clone(&self.abr_backoff),
+            abr_epoch: self.abr_epoch,
             abr_pixel_cap: Arc::clone(&self.abr_pixel_cap),
             video_switch_tx: Arc::clone(&self.video_switch_tx),
             buffer_config: Arc::clone(&self.buffer_config),
@@ -959,6 +969,8 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             abr_video_profile: Arc::new(ArcSwap::from_pointee(AbrVideoProfile::default())),
             abr_switch_at: Arc::new(StdMutex::new(None)),
             abr_decode_watch: Arc::new(StdMutex::new(Default::default())),
+            abr_backoff: Arc::new(StdMutex::new(Default::default())),
+            abr_epoch: Instant::now(),
             abr_pixel_cap: Arc::new(AtomicU64::new(u64::MAX)),
             video_switch_tx: Arc::new(StdMutex::new(None)),
             buffer_config: Arc::new(StdMutex::new(BufferConfig::default())),
@@ -1231,6 +1243,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         // says nothing about this ladder.
         self.abr_pixel_cap.store(u64::MAX, Ordering::Relaxed);
         *self.abr_decode_watch.lock().unwrap() = Default::default();
+        *self.abr_backoff.lock().unwrap() = Default::default();
 
         let manifest = match &self.manifest {
             Some(m) => m,
@@ -1541,8 +1554,12 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
     /// soft-swap path without simulating bandwidth changes. Unlike
     /// `change_video_track`, this does NOT flip the ABR strategy back
     /// to Manual — the next ABR tick can immediately re-evaluate.
+    ///
+    /// Splices at the next segment boundary (so a test sees the switch
+    /// within seconds); the ABR engine's own switches wait for the end of
+    /// the downloaded buffer instead.
     pub fn change_video_track_soft(&self, representation: &VideoRepresenation) {
-        self.apply_video_representation_soft(representation);
+        self.apply_video_representation_soft(representation, false, None);
     }
 
     /// ABR-driven swap. Soft: hands the new representation to the running
@@ -1554,7 +1571,17 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
     /// Never called for user-driven switches: those go through
     /// `change_video_track` which is intentionally hard so the user sees
     /// the picked quality immediately.
-    fn apply_video_representation_soft(&self, representation: &VideoRepresenation) {
+    ///
+    /// `at_buffer_end`: NEW takes over where OLD's downloaded media ends,
+    /// so the buffer already downloaded is played rather than thrown away
+    /// (see `SoftSwitch`); `keep_ahead_ms` moves that splice closer (see
+    /// `SoftSwitch::keep_ahead_ms`).
+    fn apply_video_representation_soft(
+        &self,
+        representation: &VideoRepresenation,
+        at_buffer_end: bool,
+        keep_ahead_ms: Option<u64>,
+    ) {
         let already = self
             .video_representation
             .lock()
@@ -1573,7 +1600,11 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         if let Some(tx) = guard.as_ref() {
             // Supervisor running — hands over without tearing audio down.
             // Supervisor emits TrackChanged itself once the handover lands.
-            let _ = tx.send(Some(representation.clone()));
+            let _ = tx.send(Some(supervisor::SoftSwitch {
+                repr: representation.clone(),
+                at_buffer_end,
+                keep_ahead_ms,
+            }));
         } else {
             // No live pipeline; just emit the event so consumers see the
             // selection update. Next play() will use the stored repr.
@@ -2251,8 +2282,6 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
     /// candidate set (e.g. `SdrOnly` drops HDR10 reps), then the bitrate
     /// selector picks the highest-bandwidth survivor that fits the EWMA.
     fn abr_tick(&self) {
-        /// Shaka Player `abr.switchInterval` default.
-        const ABR_SWITCH_INTERVAL: Duration = Duration::from_secs(8);
         /// Shaka Player `abr.minTotalBytes` default.
         const ABR_MIN_TOTAL_BYTES: u64 = 128_000;
         let strategy = **self.abr_strategy.load();
@@ -2327,12 +2356,14 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         }
         // Shaka `abr.switchInterval` (8 s), measured from the last choice —
         // the pipeline (re)start included, so the first seconds after a
-        // start, seek or switch never see another switch on top.
-        if let Some(at) = *self.abr_switch_at.lock().unwrap() {
-            if !cap_now && at.elapsed() < ABR_SWITCH_INTERVAL {
-                return;
-            }
-        }
+        // start, seek or switch never see another switch on top. Applied in
+        // `abr::decide`: an urgent down-switch (buffer nearly dry) and the
+        // overload cap do not wait for it.
+        let since_last_switch = if cap_now {
+            None
+        } else {
+            self.abr_switch_at.lock().unwrap().map(|at| at.elapsed())
+        };
 
         // A reference to the shared adaptation. It used to be deep-copied (every
         // representation with its full segment list: thousands of segments and
@@ -2382,56 +2413,91 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                 .iter()
                 .position(|&i| adaptation.representations[i].id == cid)
         });
-        let pick_local = match crate::abr::pick_representation(&bws, ewma_bps, safety, current_local) {
-            Some(i) => i,
-            None => return,
-        };
-        let pick_idx = candidate_indices[pick_local];
-        let picked = &adaptation.representations[pick_idx];
-        if Some(picked.id) == current_id {
-            return;
-        }
-
-        // Buffer gate for UP-switches. A higher rung means a heavier segment +
-        // a codec reconfigure (e.g. 1080p -> 4K); at the cold start or right
-        // after a (re)build the buffer is near-empty, so the make-before-break
-        // swap starves -> a visible buffering hitch + a LATE cascade (the rough
-        // start, no seek involved). Defer until a cushion exists. Down-switches
-        // are NOT gated — dropping a rung is how we AVOID starvation when
-        // bandwidth falls, so it must fire even on a thin buffer.
-        let cur_bw = self
+        let (cur_bw, content_end_ms) = self
             .video_representation
             .lock()
             .unwrap()
             .as_ref()
-            .map(|r| r.bandwidth)
-            .unwrap_or(0);
-        if picked.bandwidth > cur_bw {
-            // ExoPlayer gates up-switches on buffered media too
-            // (`minDurationForQualityIncreaseMs`, 10 s against its 50 s
-            // buffer); ours is scaled to the 8 s buffer target.
-            const MIN_UPSWITCH_BUFFER_MS: i64 = 4_000;
-            // position_ms is 0-based, the decoded gauge absolute: compare on
-            // the absolute axis, or the origin inflates the buffer and the
-            // gate never holds an up-switch back.
-            let pos = self.position_ms.load(Ordering::Relaxed) as i64
-                + self.stats.content_origin_ms.load(Ordering::Relaxed);
-            let decoded = self.stats.last_decoded_pts_ms.load(Ordering::Relaxed);
-            let buffered_ahead_ms = (decoded - pos).max(0);
-            if buffered_ahead_ms < MIN_UPSWITCH_BUFFER_MS {
+            .map(|r| (r.bandwidth, r.segments.last().map_or(i64::MAX, |s| s.end_time().as_millis() as i64)))
+            .unwrap_or((0, i64::MAX));
+        // The rest of the title is downloaded: a switch (which takes effect
+        // where the buffer ends) would change nothing.
+        if self.stats.last_decoded_pts_ms.load(Ordering::Relaxed) >= content_end_ms {
+            return;
+        }
+        // Downloaded media ahead of the playhead. position_ms is 0-based, the
+        // gauge absolute: compare on the absolute axis, or the origin
+        // inflates the buffer and every buffer gate opens.
+        let pos = self.position_ms.load(Ordering::Relaxed) as i64
+            + self.stats.content_origin_ms.load(Ordering::Relaxed);
+        let buffered_ahead_ms = (self.stats.last_decoded_pts_ms.load(Ordering::Relaxed) - pos).max(0);
+        // What the buffer fills to at this bitrate: the time target, or less
+        // where the byte cap is tighter (a 4K rung on a TV).
+        let cfg = self.buffer_config();
+        let mut buffer_target_ms = cfg.max_secs.max(2) as i64 * 1000;
+        if cur_bw > 0 {
+            let by_bytes_ms = (cfg.max_bytes as f64 * 8.0 / cur_bw as f64 * 1000.0) as i64;
+            buffer_target_ms = buffer_target_ms.min(by_bytes_ms.max(2_000));
+        }
+        let now = self.abr_epoch.elapsed();
+        let mut backoff = self.abr_backoff.lock().unwrap();
+        let input = crate::abr::AbrInput {
+            bandwidths_bps: &bws,
+            current: current_local,
+            current_bps: cur_bw,
+            estimate_bps: ewma_bps,
+            safety_factor: safety,
+            buffer_ahead_ms: buffered_ahead_ms,
+            buffer_target_ms,
+            since_last_switch,
+        };
+        let (pick_local, up) = match crate::abr::decide(&input, &mut backoff, now) {
+            crate::abr::AbrDecision::Stay => return,
+            crate::abr::AbrDecision::Deferred { to, why } => {
                 log::debug!(
-                    "[abr] up-switch to {} deferred: buffer {}ms < {}ms",
-                    picked.id, buffered_ahead_ms, MIN_UPSWITCH_BUFFER_MS
+                    "[abr] switch to repr {} deferred: {} (estimate={}bps buffer={}ms/{}ms up-hold={}s)",
+                    adaptation.representations[candidate_indices[to]].id,
+                    why,
+                    ewma_bps,
+                    buffered_ahead_ms,
+                    buffer_target_ms,
+                    backoff.hold().as_secs()
                 );
                 return;
             }
+            crate::abr::AbrDecision::Switch { to, up } => (to, up),
+        };
+        let picked = &adaptation.representations[candidate_indices[pick_local]];
+        if Some(picked.id) == current_id {
+            return;
         }
+        backoff.record(up, now);
+        drop(backoff);
         log::info!(
-            "[abr] switch repr {:?} -> {} (ewma={}bps safety={} profile={:?})",
-            current_id, picked.id, ewma_bps, safety, profile
+            "[abr] switch repr {:?} -> {} (estimate={}bps buffer={}ms safety={} profile={:?})",
+            current_id, picked.id, ewma_bps, buffered_ahead_ms, safety, profile
         );
         *self.abr_switch_at.lock().unwrap() = Some(Instant::now());
-        self.apply_video_representation_soft(picked);
+        // A bandwidth switch takes effect where the downloaded buffer ends.
+        // Leaving a rung the device cannot decode in time (the overload cap)
+        // or one the profile no longer allows cannot wait for that: the
+        // next segment boundary, as before.
+        let at_buffer_end = !cap_now && current_local.is_some();
+        // An up-switch with a wide margin splices earlier and re-fetches
+        // the rest of the buffer at the better rung (`upswitch_keep_ms`).
+        let keep_ms = if at_buffer_end && up {
+            let segment_ms = picked
+                .segments
+                .first()
+                .map_or(0, |s| s.end_time().saturating_sub(s.start_time()).as_millis() as i64);
+            crate::abr::upswitch_keep_ms(buffered_ahead_ms, segment_ms, picked.bandwidth, ewma_bps)
+        } else {
+            None
+        };
+        if let Some(k) = keep_ms {
+            log::info!("[abr] up-switch keeps {k}ms of the {buffered_ahead_ms}ms buffer; the rest is fetched again");
+        }
+        self.apply_video_representation_soft(picked, at_buffer_end, keep_ms.map(|k| k as u64));
     }
 
     pub fn change_audio_track(
@@ -2849,7 +2915,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
 
                 // Fresh per-iteration switch channel for ABR soft-swaps.
                 let (switch_tx, switch_rx) =
-                    tokio::sync::watch::channel::<Option<VideoRepresenation>>(None);
+                    tokio::sync::watch::channel::<Option<supervisor::SoftSwitch>>(None);
                 *video_switch_slot.lock().unwrap() = Some(switch_tx);
 
                 // Capacity 8: keeps concurrent D3D11VA surfaces (DPB ~7 + pipeline)
@@ -3630,92 +3696,6 @@ hi
         // Right after a segment boundary (24.001 s) → segment 4.
         assert_eq!(find_segment_index(&segs, Duration::from_millis(24_001)), 4);
     }
-
-    // ---------------- update_bandwidth_ewma ----------------
-
-    #[test]
-    fn ewma_seeds_with_instant_value_when_zero() {
-        let ewma = AtomicU64::new(0);
-        // 1 MB in 1 second = 8 Mbps.
-        update_bandwidth_ewma(&ewma, 1_000_000, Duration::from_secs(1));
-        assert_eq!(ewma.load(Ordering::Relaxed), 8_000_000);
-    }
-
-    #[test]
-    fn ewma_skips_zero_and_negative_inputs() {
-        let ewma = AtomicU64::new(5_000_000);
-        // Zero bytes — should not change EWMA.
-        update_bandwidth_ewma(&ewma, 0, Duration::from_secs(1));
-        assert_eq!(ewma.load(Ordering::Relaxed), 5_000_000);
-        // Zero elapsed — should not change EWMA (divide-by-zero guard).
-        update_bandwidth_ewma(&ewma, 1_000_000, Duration::ZERO);
-        assert_eq!(ewma.load(Ordering::Relaxed), 5_000_000);
-    }
-
-    #[test]
-    fn ewma_converges_with_repeated_samples() {
-        let ewma = AtomicU64::new(0);
-        // Seed with 1 Mbps.
-        update_bandwidth_ewma(&ewma, 125_000, Duration::from_secs(1)); // 1 Mbps
-        let seeded = ewma.load(Ordering::Relaxed);
-        assert_eq!(seeded, 1_000_000);
-
-        // Drive with 5 Mbps samples — EWMA should rise toward 5 Mbps.
-        for _ in 0..20 {
-            update_bandwidth_ewma(&ewma, 625_000, Duration::from_secs(1));
-        }
-        let after = ewma.load(Ordering::Relaxed);
-        // Analytical: y_n = 5_000_000 − (5_000_000 − 1_000_000) × (7/8)^n.
-        // After 20 samples that's ≈ 4_718_500 — 94% of the way to target.
-        // Lower bound below leaves a safety margin for integer-truncation
-        // jitter; upper bound asserts we never overshoot.
-        assert!(
-            (4_700_000..=5_000_000).contains(&after),
-            "EWMA didn't converge: {} (expected ~4.7M..5M after 20 samples)",
-            after
-        );
-    }
-
-    #[test]
-    fn ewma_steady_state_holds() {
-        // Once converged, repeated identical samples shouldn't drift.
-        let ewma = AtomicU64::new(5_000_000);
-        for _ in 0..50 {
-            update_bandwidth_ewma(&ewma, 625_000, Duration::from_secs(1));
-        }
-        let after = ewma.load(Ordering::Relaxed);
-        // Stay within 1% of seed value.
-        assert!(
-            (4_950_000..=5_050_000).contains(&after),
-            "EWMA drifted at steady state: {}",
-            after
-        );
-    }
-
-    #[test]
-    fn ewma_smooths_single_spike() {
-        // Steady 5 Mbps, then one 50 Mbps spike — EWMA shouldn't blow up.
-        let ewma = AtomicU64::new(0);
-        update_bandwidth_ewma(&ewma, 625_000, Duration::from_secs(1));
-        for _ in 0..30 {
-            update_bandwidth_ewma(&ewma, 625_000, Duration::from_secs(1));
-        }
-        let stable = ewma.load(Ordering::Relaxed);
-        assert!(stable > 4_900_000 && stable <= 5_000_000);
-
-        // One 50 Mbps sample.
-        update_bandwidth_ewma(&ewma, 6_250_000, Duration::from_secs(1));
-        let after_spike = ewma.load(Ordering::Relaxed);
-        // EWMA moves toward 50 Mbps by alpha=1/8, so jumps to ~5+(50-5)/8 ≈ 10.6 Mbps.
-        // Crucially it does NOT just snap to 50 Mbps.
-        assert!(
-            after_spike > 10_000_000 && after_spike < 12_000_000,
-            "spike absorption broken: stable={} after_spike={}",
-            stable,
-            after_spike
-        );
-    }
-
 
     // ---- buffer-ahead gauge across an ABR swap ------------------------------
 

@@ -49,13 +49,41 @@ async fn wait_for_video_window(window: &DirectWindow, direct: bool, stop_flag: &
     true
 }
 
+/// A soft video switch handed to the supervisor.
+#[derive(Clone)]
+pub(crate) struct SoftSwitch {
+    pub repr: VideoRepresenation,
+    /// Splice where OLD's downloaded media ends instead of at the next
+    /// segment boundary. The ABR engine's switches do: everything already
+    /// downloaded plays, and NEW takes over behind it. Splicing at the next
+    /// boundary threw the rest of the buffer away (up to 30 s and 96 MiB) and
+    /// left one segment between the picture and a rebuffer, on every switch
+    /// and in both directions — a down-switch, made because the link got
+    /// worse, then had to rebuild the buffer through that worse link. In a
+    /// network simulation of a Wi-Fi alternating 22/7 Mbps every 30 s this
+    /// was most of the stalls and ~11 GB of discarded downloads in 20 × 15
+    /// min (see `abr::tests::sim_*`). The test hook
+    /// (`Player::change_video_track_soft`) keeps the next boundary, so a
+    /// switch test sees its switch within seconds.
+    pub at_buffer_end: bool,
+    /// With `at_buffer_end`: NEW takes over this far ahead of the playhead
+    /// when that comes before the end of the buffer, and OLD's media past it
+    /// is dropped. An up-switch on a link with a wide margin sets it, so the
+    /// better picture does not wait for a whole buffer of the lower rung
+    /// (see `abr::upswitch_keep_ms`).
+    pub keep_ahead_ms: Option<u64>,
+}
+
 /// Long-lived task that owns the video pipeline for a single `play()` call.
 /// It runs one representation's decode at a time and switches on ABR request.
 ///
 /// Make-before-break soft-switch flow on receiving a new representation:
 ///   1. Compute the next segment in the NEW representation that starts after
 ///      the current playback PTS, so the first new frame can't land before the
-///      last old frame on the timeline.
+///      last old frame on the timeline — or, for an ABR switch
+///      ([`SoftSwitch::at_buffer_end`]), the first segment OLD has not
+///      downloaded: OLD stops downloading there and plays its buffer out,
+///      while NEW downloads behind it within the same buffer budget.
 ///   2. Prefetch NEW via [`video_prefetch`] — download its init + first
 ///      segment(s) into a buffer — WHILE the OLD pipeline keeps decoding and
 ///      feeding av_sync. Prefetch touches only the network, never the HW
@@ -86,7 +114,7 @@ pub(super) async fn video_supervisor(
     decoder_factory: VideoDecoderFactory,
     http: Arc<HttpClient>,
     stats: Arc<StatsState>,
-    mut switch_rx: tokio::sync::watch::Receiver<Option<VideoRepresenation>>,
+    mut switch_rx: tokio::sync::watch::Receiver<Option<SoftSwitch>>,
     position_ms: Arc<AtomicU64>,
     events: Arc<crate::debug::EventBus>,
     segments_in_flight: usize,
@@ -221,7 +249,7 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
         // Race: play-level stop, the current pipeline finishing on its own
         // (natural EOF — must propagate so the keepalive frame_sender drops,
         // the channel closes, and av_sync fires EndOfStream), or an ABR switch.
-        let new_repr: VideoRepresenation = loop {
+        let SoftSwitch { repr: new_repr, at_buffer_end, keep_ahead_ms } = loop {
             tokio::select! {
                 _ = stop.notified() => {
                     signal_stop(&cur_flag, &cur_stop);
@@ -359,6 +387,7 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
                                 soft_end,
                                 feed_end,
                                 usize::MAX,
+                                None,
                             )
                             .await?;
                             run_decode(
@@ -420,6 +449,40 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
         if new_start + 1 < new_repr.segments.len() {
             new_start += 1;
         }
+        // ABR: at the end of OLD's buffer (see `SoftSwitch::at_buffer_end`).
+        // The download gauge is the end of the last segment OLD finished,
+        // i.e. the start of the first one it has not: NEW starts there. OLD
+        // may be halfway through that very segment; it then downloads it
+        // too and that one segment is fetched twice - the decode side cuts
+        // OLD at the boundary either way.
+        if at_buffer_end {
+            let mut frontier_ms = stats.last_decoded_pts_ms.load(Ordering::Relaxed);
+            if let Some(keep) = keep_ahead_ms {
+                // An early splice: the first segment starting at or after
+                // `keep` ahead of the picture, if the buffer reaches past it.
+                let keep_at = pos + Duration::from_millis(keep);
+                let idx = find_segment_index(&new_repr.segments, keep_at);
+                let idx = match new_repr.segments.get(idx) {
+                    Some(s) if s.start_time() < keep_at => idx + 1,
+                    _ => idx,
+                };
+                if let Some(s) = new_repr.segments.get(idx) {
+                    frontier_ms = frontier_ms.min(s.start_time().as_millis() as i64);
+                }
+            }
+            let content_end_ms = new_repr.segments.last().map_or(0, |s| s.end_time().as_millis() as i64);
+            if frontier_ms > 0 && frontier_ms >= content_end_ms {
+                // Everything left is downloaded already: nothing to switch.
+                // (`abr_tick` does not ask for this; a request racing the
+                // last download can.)
+                log::info!("[abr] switch to repr {} skipped: the rest of the title is buffered", new_repr.id);
+                continue;
+            }
+            if frontier_ms > 0 {
+                let frontier_idx = find_segment_index(&new_repr.segments, Duration::from_millis(frontier_ms as u64));
+                new_start = new_start.max(frontier_idx);
+            }
+        }
 
         // The boundary is whatever the MANIFEST says, so we can also CHOOSE
         // WHICH one. The next boundary can be milliseconds away — the switch
@@ -466,19 +529,30 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
             }
         }
 
+        let boundary_ahead_ms = new_repr
+            .segments
+            .get(new_start)
+            .map(|s| s.start_time().saturating_sub(pos).as_millis() as u64)
+            .unwrap_or(0);
         log::info!(
-            "[abr] soft switch: repr {} -> {} from seg {} (pos {}ms)",
-            current_repr.id, new_repr.id, new_start, pos.as_millis()
+            "[abr] soft switch: repr {} -> {} from seg {} (pos {}ms, {}ms ahead{})",
+            current_repr.id,
+            new_repr.id,
+            new_start,
+            pos.as_millis(),
+            boundary_ahead_ms,
+            if at_buffer_end { ", at the end of the buffer" } else { "" }
         );
         stats.debug.log(
             "abr",
             format!(
-                "switch repr {} ({}p) -> {} ({}p) from segment {}, measured {:.1} Mb/s",
+                "switch repr {} ({}p) -> {} ({}p) from segment {} ({:.1} s ahead), measured {:.1} Mb/s",
                 current_repr.id,
                 current_repr.height,
                 new_repr.id,
                 new_repr.height,
                 new_start,
+                boundary_ahead_ms as f64 / 1000.0,
                 measured_download_bps(&stats) * 8.0 / 1_000_000.0
             ),
         );
@@ -496,6 +570,13 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
         let new_flag = Arc::new(AtomicBool::new(false));
         let new_soft_end = Arc::new(AtomicUsize::new(usize::MAX));
         let new_feed_end = Arc::new(AtomicUsize::new(usize::MAX));
+        // OLD's segments still ahead of the picture, counted against NEW's
+        // download budget while OLD plays its buffer out (see download_task).
+        let old_ahead_segments = |segs: &[Segment]| {
+            let pos = Duration::from_millis(position_ms.load(Ordering::Relaxed)) + origin;
+            new_start.saturating_sub(find_segment_index(segs, pos))
+        };
+        let held = at_buffer_end.then(|| Arc::new(AtomicUsize::new(old_ahead_segments(&new_repr.segments))));
         let mut new_pf = tokio::select! {
             r = video_prefetch(
                 &new_repr,
@@ -509,6 +590,7 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
                 new_soft_end.clone(),
                 new_feed_end.clone(),
                 PRIME_TARGET,
+                held.clone(),
             ) => match r {
                 Ok(pf) => pf,
                 Err(e) => {
@@ -558,6 +640,16 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
                 return Err("video pipeline failed during an ABR prefetch".into());
             }
         };
+
+        // At the end of OLD's buffer: OLD downloads nothing past it from here
+        // on, and NEW's downloads continue the buffer gauge right where
+        // OLD's stop. Left to OLD, the gauge would read only OLD's shrinking
+        // tail for the whole wait, and the ABR engine would see a buffer
+        // running dry that is in fact being refilled by NEW.
+        if at_buffer_end {
+            cur_soft_end.store(new_start, Ordering::Relaxed);
+            new_pf.take_over_buffer_gauge(&stats);
+        }
 
         // --- step 2: wait until NEW has buffered enough to decode without a
         // network wait. OLD keeps feeding av_sync throughout.
@@ -609,6 +701,46 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
             .unwrap_or(0);
         if boundary_ms != 0 {
             handoff.set_cutoff(boundary_ms as i64 * 1000);
+        }
+
+        // --- step 2.55, at the end of the buffer only: OLD plays its buffer
+        // down to the last few seconds before the boundary while NEW only
+        // downloads (within the shared budget, `held`). From there on the
+        // switch is the ordinary one: a boundary a few seconds ahead. Starting
+        // the warm decode below now would keep a second decoder alive beside
+        // OLD for the whole buffer, 30 s and more.
+        if at_buffer_end && boundary_ms != 0 {
+            const SWITCH_LEAD_MS: u64 = 5_000;
+            loop {
+                if let Some(held) = &held {
+                    held.store(old_ahead_segments(&new_repr.segments), Ordering::Relaxed);
+                }
+                let rendered_abs = position_ms.load(Ordering::Relaxed) + origin.as_millis() as u64;
+                if old_done || rendered_abs + SWITCH_LEAD_MS >= boundary_ms {
+                    break;
+                }
+                let remaining = boundary_ms - (rendered_abs + SWITCH_LEAD_MS);
+                tokio::select! {
+                    _ = crate::rt::sleep(Duration::from_millis(remaining.min(250))) => {}
+                    _ = stop.notified() => {
+                        signal_stop(&new_flag, &new_stop);
+                        signal_stop(&cur_flag, &cur_stop);
+                        let _ = cur_handle.await;
+                        return Ok(());
+                    }
+                    res = &mut cur_handle => {
+                        if let Ok(Err(e)) = res {
+                            log::error!("[video] supervisor: pipeline failed while playing out its buffer: {}", e);
+                            old_error = Some(e.to_string());
+                        }
+                        old_done = true;
+                    }
+                }
+            }
+            log::info!(
+                "[abr] OLD's buffer played down to the switch lead {}ms after the switch request",
+                swap_t0.elapsed().as_millis()
+            );
         }
 
         // --- step 2.6, renderer-path platforms only: warm handoff. Desktop
@@ -715,15 +847,47 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
         // decoded by the time OLD's buffered tail drains.
         const BOUNDARY_LEAD_MS: u64 = 150;
         // Never wait forever (e.g. OLD stalls) — cap and switch anyway.
+        //
+        // Not at the end of the buffer: OLD has nothing past the boundary
+        // there, so a stalled or failed OLD ends the wait by itself (its
+        // decode runs out of segments, or fails: both resolve `cur_handle`,
+        // and the tail wait below is bounded). The cap would only fire on a
+        // pause, and "switching mid-segment" then puts NEW's first frame
+        // seconds ahead of the picture - frozen until the playhead got there.
         const MAX_BOUNDARY_WAIT: Duration = Duration::from_secs(15);
         let wait_start = Instant::now();
-        while !old_done && boundary_ms != 0 {
+        // At the end of the buffer OLD's decode ends by itself: it has fed
+        // its last segment, while the frames it decoded (~0.3 s) are still on
+        // their way to the screen. Tearing down there would drop its codec,
+        // and on the direct path the frames with it - so keep waiting for
+        // the picture, for as long as the picture moves. The frames still in
+        // the codec may never come out without more input, so a picture
+        // standing still for TAIL_STALL ends the wait (and a pause).
+        const TAIL_STALL: Duration = Duration::from_millis(500);
+        let mut tail_pos = u64::MAX;
+        let mut tail_moved = Instant::now();
+        while boundary_ms != 0 && (!old_done || (at_buffer_end && old_error.is_none())) {
+            if let Some(held) = &held {
+                held.store(old_ahead_segments(&new_repr.segments), Ordering::Relaxed);
+            }
             let rendered_abs =
                 position_ms.load(Ordering::Relaxed) + origin.as_millis() as u64;
             if rendered_abs + BOUNDARY_LEAD_MS >= boundary_ms {
                 break;
             }
-            if wait_start.elapsed() >= MAX_BOUNDARY_WAIT {
+            if old_done {
+                if rendered_abs != tail_pos {
+                    tail_pos = rendered_abs;
+                    tail_moved = Instant::now();
+                } else if tail_moved.elapsed() >= TAIL_STALL {
+                    log::info!(
+                        "[abr] OLD's tail ended {}ms before the boundary; switching",
+                        boundary_ms - rendered_abs
+                    );
+                    break;
+                }
+            }
+            if !at_buffer_end && wait_start.elapsed() >= MAX_BOUNDARY_WAIT {
                 log::warn!("[abr] boundary wait hit cap; switching mid-segment");
                 break;
             }
@@ -739,10 +903,12 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
                         release.notify_one();
                     }
                     signal_stop(&cur_flag, &cur_stop);
-                    let _ = cur_handle.await;
+                    if !old_done {
+                        let _ = cur_handle.await;
+                    }
                     return Ok(());
                 }
-                res = &mut cur_handle => {
+                res = &mut cur_handle, if !old_done => {
                     if let Ok(Err(e)) = res {
                         log::error!("[video] supervisor: pipeline failed during boundary wait: {}", e);
                         old_error = Some(e.to_string());
@@ -858,6 +1024,10 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
         // picture, so it becomes the pipeline that publishes buffer-ahead.
         if let Some(pf) = new_pf.as_ref() {
             pf.take_over_buffer_gauge(&stats);
+        }
+        // ...and its download budget is the whole buffer again.
+        if let Some(held) = &held {
+            held.store(0, Ordering::Relaxed);
         }
 
         // OLD's decode has ended; when it came in through a warm handoff, its

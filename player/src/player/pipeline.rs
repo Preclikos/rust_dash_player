@@ -126,6 +126,9 @@ pub(super) async fn video_prefetch(
     // "never signal" — used for the initial pipeline, which has no OLD to
     // overlap and so decodes immediately.
     prime_target: usize,
+    // OLD's segments still ahead of the playhead while a switch at the end
+    // of OLD's buffer waits (see `download_task`); `None` otherwise.
+    held_elsewhere: Option<Arc<AtomicUsize>>,
 ) -> Result<VideoPrefetch, Box<dyn Error + Send + Sync>> {
     let (download_tx, download_rx) = mpsc::channel::<DataSegment>(segments_in_flight);
 
@@ -242,6 +245,7 @@ pub(super) async fn video_prefetch(
         crate::debug::Track::Video,
         Some(on_video_dl),
         soft_end_exclusive,
+        held_elsewhere,
     ));
 
     Ok(VideoPrefetch {
@@ -619,6 +623,7 @@ pub(super) async fn video_play(
         soft_end_exclusive,
         feed_end,
         usize::MAX,
+        None,
     )
     .await?;
     run_decode(
@@ -728,6 +733,7 @@ pub(super) async fn audio_play(
         // session), so the soft-end mechanism is unused — usize::MAX
         // disables the early break.
         Arc::new(AtomicUsize::new(usize::MAX)),
+        None,
     ));
     let decoder_task = crate::rt::spawn(audio_decoder_task(
         download_rx,
@@ -804,6 +810,7 @@ pub(super) async fn audio_passthrough_play(
         // audio buffer at all (nothing is decoded on this path).
         Some(audio_buffer_gauge(&stats)),
         Arc::new(AtomicUsize::new(usize::MAX)),
+        None,
     ));
     let feed = crate::rt::spawn(audio_passthrough_task(
         download_rx,

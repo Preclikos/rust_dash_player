@@ -3,6 +3,29 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
+## Unreleased
+
+### All platforms
+
+- **ABR on a fluctuating connection: fewer switches, far fewer stalls.** An
+  automatic switch no longer throws the downloaded buffer away: the new
+  quality takes over where the buffer ends, so up to 30 s of video is not
+  downloaded twice and a down-switch no longer leaves one segment between
+  the picture and a stall. A dip the buffer can carry no longer switches
+  down; an almost empty buffer switches down at once. Up-switches that get
+  reversed back off (15 s, doubling to 2 min). The estimate is Shaka's
+  fast/slow time-weighted pair over video segments only (audio segments
+  measured the round trip and pulled it down). In a network simulation
+  (`abr::tests::sim_*`, 20 runs each) a Wi-Fi alternating 22/7 Mb/s every
+  30 s went from 602 switches and 110 s of stalls to 51 and 16 s, a random
+  2-20 Mb/s link from 124 s of stalls to 24 s; a steady link is unchanged.
+  When the link is back after a dip and carries the better quality with the
+  usual margin, the switch keeps 20 s of the buffer and fetches the rest
+  again at the new quality, so it shows ~20 s sooner, at no extra stall.
+- Conformance harness: `--abr <safety_factor>` runs the ABR engine, and
+  `scripts/conformance/rangesrv.py --shape HI:LO:PERIOD` throttles the test
+  server like a link alternating between two rates.
+
 ## 0.3.12
 
 ### All native platforms

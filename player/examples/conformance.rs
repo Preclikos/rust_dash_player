@@ -42,6 +42,9 @@
 //!     [--mark-period-ms 2000]    # flash+beep spacing (Dolby AVSync streams: 3000)
 //!     [--max-late-pct 2.0]       # frames presented >45 ms late, % of decoded
 //!     [--allowed-stalls N]       # default = --seeks (a post-seek spinner is fine)
+//!     [--abr 1.43]               # run the ABR engine (BandwidthEwma, this safety factor);
+//!                                # with scripts/conformance/rangesrv.py --shape for a
+//!                                # fluctuating link
 //! ```
 //!
 //! Exit code 0 = every threshold held; 1 = at least one FAIL (printed).
@@ -78,6 +81,7 @@ struct Args {
     buffer_secs: Option<u32>,
     rate: f64,
     mute: bool,
+    abr: Option<f32>,
 }
 
 fn parse_args() -> Args {
@@ -100,6 +104,7 @@ fn parse_args() -> Args {
         buffer_secs: None,
         rate: 1.0,
         mute: false,
+        abr: None,
     };
     while let Some(arg) = it.next() {
         let mut val = |name: &str| it.next().unwrap_or_else(|| panic!("{name} needs a value"));
@@ -113,6 +118,7 @@ fn parse_args() -> Args {
             "--hud" => a.hud = true,
             "--mute" => a.mute = true,
             "--rate" => a.rate = val("--rate").parse().expect("--rate"),
+            "--abr" => a.abr = Some(val("--abr").parse().expect("--abr")),
             "--buffer-secs" => a.buffer_secs = Some(val("--buffer-secs").parse().expect("--buffer-secs")),
             "--switches" => a.switches = val("--switches").parse().expect("--switches"),
             "--seeks" => a.seeks = val("--seeks").parse().expect("--seeks"),
@@ -582,6 +588,9 @@ async fn main() {
     let aa = tracks.audio.first().expect("no audio adaptation").clone();
     let ar = aa.representations.first().expect("no audio reps").clone();
     player.set_audio_track(&aa, &ar);
+    if let Some(safety_factor) = args.abr {
+        player.set_abr_strategy(player::AbrStrategy::BandwidthEwma { safety_factor });
+    }
     eprintln!(
         "[conformance] prepared in {} ms — video reps {}..{} ({} total), scenario {}s/{}sw/{}seek",
         t0.elapsed().as_millis(),
