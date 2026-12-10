@@ -152,6 +152,17 @@ fn plan_buffer(cfg: &BufferConfig, segment_secs: f64, bandwidth_bps: u64) -> Buf
 /// segments yet (converting buffer-target-seconds into segments in flight).
 const ASSUMED_SEGMENT_SECS: f64 = 2.0;
 
+/// What the video buffer fills to at `bitrate_bps`: the time target, or
+/// less where the byte cap is tighter (a 4K rung on a TV). Never under 2 s.
+fn buffer_target_ms(cfg: &BufferConfig, bitrate_bps: u64) -> i64 {
+    let by_time = cfg.max_secs.max(2) as i64 * 1000;
+    if bitrate_bps == 0 {
+        return by_time;
+    }
+    let by_bytes = (cfg.max_bytes as f64 * 8.0 / bitrate_bps as f64 * 1000.0) as i64;
+    by_time.min(by_bytes.max(2_000))
+}
+
 /// Typical segment duration of a representation: the median of its first
 /// segments (the last one of a title is often short). `None` without timing.
 fn typical_segment_secs(segments: &[crate::tracks::segment::Segment]) -> Option<f64> {
@@ -2273,6 +2284,65 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         plan_buffer(&cfg, segment_secs, bandwidth)
     }
 
+    /// The decode-overload half of ABR: feed this tick's frame counters to
+    /// the `DecodeOverloadDetector` and, when the device has been shown
+    /// unable to keep up with the rung being played, cap the ladder below
+    /// its picture size. True when the cap was lowered this tick.
+    fn apply_overload_cap(&self, current_id: u32) -> bool {
+        let decoded = self.stats.video_frames_decoded.load(Ordering::Relaxed);
+        let dropped = self.stats.video_frames_dropped.load(Ordering::Relaxed);
+        if !self.abr_decode_watch.lock().unwrap().observe(current_id, decoded, dropped) {
+            return false;
+        }
+        let (cur_px, cur_w, cur_h) = self
+            .video_representation
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|r| (r.width as u64 * r.height as u64, r.width, r.height))
+            .unwrap_or((0, 0, 0));
+        if cur_px == 0 || cur_px >= self.abr_pixel_cap.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.abr_pixel_cap.store(cur_px, Ordering::Relaxed);
+        log::warn!(
+            "[abr] this device cannot keep up with repr {} ({}x{}): ≥{}% of its frames dropped as late for {} s — representations of {}x{} or more are out for this stream",
+            current_id,
+            cur_w,
+            cur_h,
+            (crate::abr::DecodeOverloadDetector::DROP_RATIO * 100.0) as u32,
+            crate::abr::DecodeOverloadDetector::STRIKES,
+            cur_w,
+            cur_h
+        );
+        true
+    }
+
+    /// The representations ABR may pick from: the HDR / bit-depth policy
+    /// first, then the decoder's own limit (rungs at or above the measured
+    /// overload are out; if nothing lighter exists the cap cannot help and
+    /// the set stays as the policy left it).
+    fn abr_candidates(&self, adaptation: &VideoAdaptation, profile: AbrVideoProfile) -> Vec<usize> {
+        let candidates = profile.filter_indices(&adaptation.representations);
+        let pixel_cap = self.abr_pixel_cap.load(Ordering::Relaxed);
+        if pixel_cap == u64::MAX {
+            return candidates;
+        }
+        let lighter: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let r = &adaptation.representations[i];
+                (r.width as u64) * (r.height as u64) < pixel_cap
+            })
+            .collect();
+        if lighter.is_empty() {
+            candidates
+        } else {
+            lighter
+        }
+    }
+
     /// One ABR reconsideration. Called from the per-second tick spawned in
     /// `play()`. No-op when the strategy is `Manual` or when the current
     /// adaptation has fewer than two representations to choose between.
@@ -2307,40 +2377,10 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             .as_ref()
             .map(|r| r.id);
 
-        // Device overload → pixel cap (`DecodeOverloadDetector`). Evaluated
-        // every tick the pipeline is live, before any of the gates below: a
-        // rung the device cannot keep up with is the one case a switch must
-        // not wait for the switch interval.
-        let cap_now = current_id.is_some_and(|cid| {
-            let decoded = self.stats.video_frames_decoded.load(Ordering::Relaxed);
-            let dropped = self.stats.video_frames_dropped.load(Ordering::Relaxed);
-            let overloaded = self.abr_decode_watch.lock().unwrap().observe(cid, decoded, dropped);
-            if !overloaded {
-                return false;
-            }
-            let (cur_px, cur_w, cur_h) = self
-                .video_representation
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|r| (r.width as u64 * r.height as u64, r.width, r.height))
-                .unwrap_or((0, 0, 0));
-            if cur_px == 0 || cur_px >= self.abr_pixel_cap.load(Ordering::Relaxed) {
-                return false;
-            }
-            self.abr_pixel_cap.store(cur_px, Ordering::Relaxed);
-            log::warn!(
-                "[abr] this device cannot keep up with repr {} ({}x{}): ≥{}% of its frames dropped as late for {} s — representations of {}x{} or more are out for this stream",
-                cid,
-                cur_w,
-                cur_h,
-                (crate::abr::DecodeOverloadDetector::DROP_RATIO * 100.0) as u32,
-                crate::abr::DecodeOverloadDetector::STRIKES,
-                cur_w,
-                cur_h
-            );
-            true
-        });
+        // Device overload → pixel cap. Evaluated every tick the pipeline is
+        // live, before any of the gates below: a rung the device cannot keep
+        // up with is the one case a switch must not wait for the interval.
+        let cap_now = current_id.is_some_and(|cid| self.apply_overload_cap(cid));
 
         let ewma_bps = self.stats.bandwidth_bps_estimate.load(Ordering::Relaxed);
         // Warmup: don't switch until we have *some* sample. Otherwise the
@@ -2375,26 +2415,8 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             return;
         }
 
-        // Stage 1: filter by HDR / bit-depth policy.
         let profile = **self.abr_video_profile.load();
-        let mut candidate_indices = profile.filter_indices(&adaptation.representations);
-        // Stage 1b: the decoder's own limit. Rungs at or above the measured
-        // overload are out; if nothing lighter exists the cap cannot help
-        // and the set stays as it is.
-        let pixel_cap = self.abr_pixel_cap.load(Ordering::Relaxed);
-        if pixel_cap < u64::MAX {
-            let lighter: Vec<usize> = candidate_indices
-                .iter()
-                .copied()
-                .filter(|&i| {
-                    let r = &adaptation.representations[i];
-                    (r.width as u64) * (r.height as u64) < pixel_cap
-                })
-                .collect();
-            if !lighter.is_empty() {
-                candidate_indices = lighter;
-            }
-        }
+        let candidate_indices = self.abr_candidates(&adaptation, profile);
         if candidate_indices.is_empty() {
             // Profile filtered everything out (e.g. SdrOnly on an HDR-only
             // adaptation). Keep the currently-playing rep rather than
@@ -2430,14 +2452,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         let pos = self.position_ms.load(Ordering::Relaxed) as i64
             + self.stats.content_origin_ms.load(Ordering::Relaxed);
         let buffered_ahead_ms = (self.stats.last_decoded_pts_ms.load(Ordering::Relaxed) - pos).max(0);
-        // What the buffer fills to at this bitrate: the time target, or less
-        // where the byte cap is tighter (a 4K rung on a TV).
-        let cfg = self.buffer_config();
-        let mut buffer_target_ms = cfg.max_secs.max(2) as i64 * 1000;
-        if cur_bw > 0 {
-            let by_bytes_ms = (cfg.max_bytes as f64 * 8.0 / cur_bw as f64 * 1000.0) as i64;
-            buffer_target_ms = buffer_target_ms.min(by_bytes_ms.max(2_000));
-        }
+        let buffer_target_ms = buffer_target_ms(&self.buffer_config(), cur_bw);
         let now = self.abr_epoch.elapsed();
         let mut backoff = self.abr_backoff.lock().unwrap();
         let input = crate::abr::AbrInput {
@@ -2485,10 +2500,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         // An up-switch with a wide margin splices earlier and re-fetches
         // the rest of the buffer at the better rung (`upswitch_keep_ms`).
         let keep_ms = if at_buffer_end && up {
-            let segment_ms = picked
-                .segments
-                .first()
-                .map_or(0, |s| s.end_time().saturating_sub(s.start_time()).as_millis() as i64);
+            let segment_ms = typical_segment_secs(&picked.segments).map_or(0, |s| (s * 1000.0) as i64);
             crate::abr::upswitch_keep_ms(buffered_ahead_ms, segment_ms, picked.bandwidth, ewma_bps)
         } else {
             None
@@ -3510,6 +3522,19 @@ mod tests {
 
     fn seg(start_s: u64, end_s: u64) -> Segment {
         Segment::new(&"http://x/".to_string(), &"s.m4s".to_string(), 0, 0, Some(start_s * 1000), Some(end_s * 1000), Some(1000)).unwrap()
+    }
+
+    #[test]
+    fn buffer_target_is_the_tighter_of_time_and_bytes() {
+        let cfg = BufferConfig { max_secs: 30, max_bytes: 64 * 1024 * 1024, ..BufferConfig::default() };
+        // 8 Mbps: 64 MiB is ~67 s, the 30 s target is tighter.
+        assert_eq!(buffer_target_ms(&cfg, 8_000_000), 30_000);
+        // 40 Mbps (4K): 64 MiB is ~13.4 s.
+        assert_eq!(buffer_target_ms(&cfg, 40_000_000), 13_421);
+        // Unknown bitrate: the time target; a tiny byte cap: never under 2 s.
+        assert_eq!(buffer_target_ms(&cfg, 0), 30_000);
+        let tiny = BufferConfig { max_bytes: 1024, ..cfg };
+        assert_eq!(buffer_target_ms(&tiny, 40_000_000), 2_000);
     }
 
     #[test]

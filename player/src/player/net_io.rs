@@ -15,6 +15,18 @@ use super::*;
 /// gets around to producing a frame.
 pub(super) type SegmentDoneCallback = Arc<dyn Fn(i64) + Send + Sync>;
 
+/// How often a download sharing its budget with another pipeline's buffer
+/// (`held_elsewhere`) checks whether room has opened.
+const SHARED_BUDGET_POLL: Duration = Duration::from_millis(250);
+
+/// Whether a download may fetch its next segment while another pipeline
+/// still holds `held` segments of the same budget: when the queue is empty
+/// (one segment always goes through, the swap waits for it) or when its
+/// queue and the other buffer together leave room under `capacity`.
+fn may_download_beside(queued: usize, held: usize, capacity: usize) -> bool {
+    queued == 0 || queued + held < capacity
+}
+
 pub(super) async fn download_task(
     segments: Vec<Segment>,
     start_index: usize,
@@ -91,11 +103,11 @@ pub(super) async fn download_task(
         if let Some(held) = &held_elsewhere {
             loop {
                 let queued = segment_sender.max_capacity() - segment_sender.capacity();
-                if queued == 0 || queued + held.load(Ordering::Relaxed) < segment_sender.max_capacity() {
+                if may_download_beside(queued, held.load(Ordering::Relaxed), segment_sender.max_capacity()) {
                     break;
                 }
                 tokio::select! {
-                    _ = crate::rt::sleep(Duration::from_millis(250)) => {}
+                    _ = crate::rt::sleep(SHARED_BUDGET_POLL) => {}
                     _ = stop.notified() => break,
                 }
                 if stop_flag.load(Ordering::Relaxed) || segment_sender.is_closed() {
@@ -840,5 +852,24 @@ mod refusal_tests {
         assert_eq!(client_error_status("http 408"), None);
         assert_eq!(client_error_status("http 503"), None);
         assert_eq!(client_error_status("connection refused"), None);
+    }
+}
+
+#[cfg(test)]
+mod shared_budget_tests {
+    use super::may_download_beside;
+
+    #[test]
+    fn the_first_segment_always_goes_through() {
+        assert!(may_download_beside(0, 10, 5));
+    }
+
+    #[test]
+    fn both_buffers_share_the_capacity() {
+        assert!(may_download_beside(1, 3, 5));
+        assert!(!may_download_beside(2, 3, 5));
+        assert!(!may_download_beside(1, 10, 5));
+        // OLD played out: only NEW's own queue counts.
+        assert!(may_download_beside(4, 0, 5));
     }
 }

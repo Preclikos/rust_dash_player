@@ -49,6 +49,187 @@ async fn wait_for_video_window(window: &DirectWindow, direct: bool, stop_flag: &
     true
 }
 
+// ---------------------------------------------------------------------------
+// Tuning
+// ---------------------------------------------------------------------------
+
+/// Pipeline failures (network death mid-stream, decoder errors) are retried
+/// from the current playback position with backoff, this many times in a
+/// row. The count resets once playback has made [`PROGRESS_RESET_MS`] of
+/// progress, so a long movie surviving three hiccups hours apart keeps
+/// recovering, while a hard failure (dead URL, broken stream) exhausts
+/// quickly and surfaces as `PlayerEvent::Error` instead of a fake
+/// EndOfStream.
+const MAX_PIPELINE_RETRIES: u32 = 3;
+const PROGRESS_RESET_MS: u64 = 10_000;
+
+/// Segments to buffer in NEW before tearing OLD down. One segment is seconds
+/// of frames, which a HW decoder chews through far faster than real time, so
+/// NEW's first frame reaches av_sync inside OLD's ~8-frame (~333 ms) drain.
+const PRIME_TARGET: usize = 1;
+
+/// Cap on how long to wait for that prefetch. Past this the swap goes ahead
+/// and accepts a freeze for this one swap rather than stalling forever on a
+/// dead or slow segment.
+const PRIME_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How long av_sync tolerates the teardown → first-NEW-frame hole before its
+/// starvation detector may flip into Buffering. Configure + first GOP is
+/// ~0.3–0.8 s (worst on MediaCodec direct); a swap that is really wedged
+/// outlives the grace and buffers honestly.
+const SWAP_GRACE: Duration = Duration::from_secs(3);
+
+/// Measured CENC decrypt throughput on the slowest hardware we target (a
+/// Google TV Streamer does ~16 MB/s: 11 MiB in ~680 ms). Used only to decide
+/// how much lead a swap needs before a segment boundary, so erring low just
+/// makes the swap pick a later boundary.
+const DECRYPT_BYTES_PER_SEC: f64 = 16.0 * 1024.0 * 1024.0;
+
+/// How long the swap may hold the OLD rung past the segment boundary waiting
+/// for NEW's first segment to finish decrypting. OLD keeps decoding its
+/// downloaded content meanwhile, so the hold costs the viewer nothing while
+/// swapping unprepared costs a visible hole (~10 dropped frames on a 4K
+/// upswitch). Sized to a whole segment (6 s ladders): a decrypt that has not
+/// finished by then is wedged and the swap goes ahead regardless.
+const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
+
+/// A switch at the end of the buffer: OLD plays its buffer down to this far
+/// before the boundary while NEW only downloads; from there on it is the
+/// ordinary switch to a boundary a few seconds ahead.
+const SWITCH_LEAD_MS: u64 = 5_000;
+
+/// Begin the swap this long before the boundary, so NEW's first GOP is
+/// decoded by the time OLD's buffered tail drains.
+const BOUNDARY_LEAD_MS: u64 = 150;
+
+/// Never wait for the boundary forever (e.g. OLD stalls): cap and switch.
+///
+/// Not at the end of the buffer: OLD has nothing past the boundary there, so
+/// a stalled or failed OLD ends the wait by itself (its decode runs out of
+/// segments, or fails: both resolve its handle, and the tail wait is
+/// bounded). The cap would only fire on a pause, and "switching mid-segment"
+/// then puts NEW's first frame seconds ahead of the picture, frozen until
+/// the playhead gets there.
+const MAX_BOUNDARY_WAIT: Duration = Duration::from_secs(15);
+
+/// At the end of the buffer OLD's decode ends by itself: it has fed its last
+/// segment, while the frames it decoded (~0.3 s) are still on their way to
+/// the screen. Tearing down there would drop its codec, and on the direct
+/// path the frames with it, so the swap waits for the picture for as long as
+/// it moves. The frames still in the codec may never come out without more
+/// input, so a picture standing still this long ends the wait (as does a
+/// pause).
+const TAIL_STALL: Duration = Duration::from_millis(500);
+
+/// Download throughput the ABR estimator is currently seeing, in BYTES/s.
+fn measured_download_bytes_per_sec(stats: &StatsState) -> f64 {
+    stats.bandwidth_bps_estimate.load(Ordering::Relaxed) as f64 / 8.0
+}
+
+// ---------------------------------------------------------------------------
+// Where a switch takes effect
+// ---------------------------------------------------------------------------
+
+/// What [`plan_switch_start`] looks at.
+struct SwitchPlanInput<'a> {
+    /// NEW's segments.
+    segments: &'a [Segment],
+    /// The picture's position on the absolute (segment) axis.
+    pos: Duration,
+    /// End of OLD's downloaded media, absolute ms; 0 = unknown.
+    downloaded_to_ms: i64,
+    at_buffer_end: bool,
+    keep_ahead_ms: Option<u64>,
+    /// NEW has the higher bitrate.
+    moving_up: bool,
+    new_bandwidth_bps: u64,
+    download_bytes_per_sec: f64,
+}
+
+/// The next boundary was too close for NEW to be ready at it, so the switch
+/// moved one segment later.
+#[derive(Debug, PartialEq)]
+struct LeadDeferral {
+    lead: Duration,
+    needed: Duration,
+    segment_bytes: f64,
+}
+
+#[derive(Debug, PartialEq)]
+enum SwitchStart {
+    /// The rest of the title is downloaded already: nothing to switch.
+    RestIsBuffered,
+    /// NEW starts at this segment.
+    At { index: usize, deferred: Option<LeadDeferral> },
+}
+
+/// Which of NEW's segments a soft switch starts at.
+///
+/// - Normally the next segment boundary after the picture: NEW starts on that
+///   keyframe-aligned boundary and OLD plays up to it, so the two are
+///   contiguous (NEW's first frame is not in the future) and the overlap for
+///   the decoder to trim is tiny. Starting on the *current* segment would
+///   make NEW decode seconds of throwaway frames to reach the splice.
+/// - At the end of the buffer ([`SoftSwitch::at_buffer_end`]): the first
+///   segment OLD has not downloaded. OLD may be halfway through that very
+///   segment; it then downloads it too and that one segment is fetched twice
+///   (the decode side cuts OLD at the boundary either way). With
+///   [`SoftSwitch::keep_ahead_ms`] the splice comes earlier: the first
+///   segment starting at or after that far ahead of the picture.
+/// - Moving up, a boundary too close to have NEW downloaded and decrypted by
+///   then (a 14 Mbps segment is ~1.5 MB of download plus ~0.7 s of CENC
+///   decrypt on a TV SoC; arriving unprepared drops ~10 frames) moves the
+///   switch one segment later: OLD keeps playing at its quality, which is
+///   what make-before-break is for. Not moving down: a down-switch is
+///   usually the buffer asking for help, and delaying it by a segment turns
+///   a quality drop into a rebuffer.
+fn plan_switch_start(input: &SwitchPlanInput) -> SwitchStart {
+    let segs = input.segments;
+    let mut start = find_segment_index(segs, input.pos);
+    if start + 1 < segs.len() {
+        start += 1;
+    }
+    if input.at_buffer_end {
+        let mut frontier_ms = input.downloaded_to_ms;
+        if let Some(keep) = input.keep_ahead_ms {
+            let keep_at = input.pos + Duration::from_millis(keep);
+            let idx = find_segment_index(segs, keep_at);
+            let idx = match segs.get(idx) {
+                Some(s) if s.start_time() < keep_at => idx + 1,
+                _ => idx,
+            };
+            if let Some(s) = segs.get(idx) {
+                frontier_ms = frontier_ms.min(s.start_time().as_millis() as i64);
+            }
+        }
+        let content_end_ms = segs.last().map_or(0, |s| s.end_time().as_millis() as i64);
+        if frontier_ms > 0 && frontier_ms >= content_end_ms {
+            return SwitchStart::RestIsBuffered;
+        }
+        if frontier_ms > 0 {
+            start = start.max(find_segment_index(segs, Duration::from_millis(frontier_ms as u64)));
+        }
+    }
+    let mut deferred = None;
+    if input.moving_up {
+        if let Some(seg) = segs.get(start) {
+            let lead = seg.start_time().saturating_sub(input.pos);
+            // Bytes from the manifest (bandwidth × segment duration), turned
+            // into time by the two rates that bound us.
+            let seg_secs = seg.end_time().saturating_sub(seg.start_time()).as_secs_f64();
+            let bytes = input.new_bandwidth_bps as f64 / 8.0 * seg_secs;
+            let dl_secs = bytes / input.download_bytes_per_sec.max(1.0);
+            let prep_secs = bytes / DECRYPT_BYTES_PER_SEC;
+            let needed = Duration::from_secs_f64((dl_secs + prep_secs) * 1.3);
+            if lead < needed && start + 1 < segs.len() {
+                deferred = Some(LeadDeferral { lead, needed, segment_bytes: bytes });
+                start += 1;
+            }
+        }
+    }
+    SwitchStart::At { index: start, deferred }
+}
+
 /// A soft video switch handed to the supervisor.
 #[derive(Clone)]
 pub(crate) struct SoftSwitch {
@@ -137,14 +318,6 @@ pub(super) async fn video_supervisor(
     // stopped" semantics for the consumer's manual retry).
     pending_resume: Arc<StdMutex<Option<Duration>>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Pipeline failures (network death mid-stream, decoder errors) are
-    // retried from the current playback position with backoff. The
-    // counter resets once playback makes real progress, so a long movie
-    // surviving three separate hiccups hours apart keeps recovering, while
-    // a hard failure (dead URL, broken stream) exhausts quickly and
-    // surfaces as PlayerEvent::Error instead of a fake EndOfStream.
-    const MAX_PIPELINE_RETRIES: u32 = 3;
-    const PROGRESS_RESET_MS: u64 = 10_000;
     // Direct mode is decided by the window the play() started with.
     let direct = video_window.is_set();
     // ABR switches that keep the decoder park it here (see DecoderHandoff).
@@ -210,40 +383,6 @@ pub(super) async fn video_supervisor(
     // has ended. The next switch waits for it, or NEW's first frames
     // interleave with that tail.
     let mut cur_pump: Option<crate::rt::JoinHandle<()>> = None;
-
-    // Segments to buffer in NEW before tearing OLD down. One segment is
-    // seconds of frames, which a HW decoder chews through far faster than
-    // real-time, so NEW's first frame reaches av_sync inside OLD's ~8-frame
-    // (~333 ms) buffer drain.
-    const PRIME_TARGET: usize = 1;
-    // Cap on how long to wait for that prefetch. Past this we swap anyway and
-    // accept (for this one swap) the old freeze rather than stalling forever on
-    // a dead/slow segment.
-    const PRIME_TIMEOUT: Duration = Duration::from_secs(8);
-    // How long av_sync tolerates the teardown→first-NEW-frame hole before its
-    // starvation detector may flip into Buffering. Configure + first-GOP is
-    // ~0.3–0.8 s (worst on MediaCodec direct); comfortably inside this. A swap
-    // that's genuinely wedged outlives the grace and buffers honestly.
-    const SWAP_GRACE: Duration = Duration::from_secs(3);
-
-/// Measured CENC decrypt throughput on the slowest hardware we target (a
-/// Google TV Streamer does ~16 MB/s: 11 MiB in ~680 ms). Used only to decide
-/// how much lead a swap needs before a segment boundary, so erring low just
-/// makes the swap pick a later boundary.
-const DECRYPT_BYTES_PER_SEC: f64 = 16.0 * 1024.0 * 1024.0;
-
-/// Download throughput the ABR estimator is currently seeing, in BYTES/s.
-fn measured_download_bytes_per_sec(stats: &StatsState) -> f64 {
-    stats.bandwidth_bps_estimate.load(Ordering::Relaxed) as f64 / 8.0
-}
-
-/// How long the swap may hold the OLD rung past the segment boundary waiting
-/// for NEW's first segment to finish decrypting. OLD keeps decoding its
-/// downloaded content meanwhile, so the hold costs the viewer nothing while
-/// swapping unprepared costs a visible hole (~10 dropped frames on a 4K
-/// upswitch). Sized to a whole segment (6 s ladders): a decrypt that has
-/// not finished by then is wedged and the swap goes ahead regardless.
-const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
 
     loop {
         // Race: play-level stop, the current pipeline finishing on its own
@@ -436,98 +575,39 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
             continue;
         }
 
-        // Switch at the NEXT segment boundary after the current position
-        // (position_ms is 0-based; segment start_times are absolute → add
-        // origin). NEW starts on that keyframe-aligned boundary and OLD plays
-        // up to it (step 2.5), so the two are contiguous: NEW's first frame
-        // isn't in the future (no forward-PTS wait) and there's only a tiny
-        // ~buffer-sized overlap for the decoder to trim. Starting on the
-        // *current* segment instead made NEW decode seconds of throwaway frames
-        // to reach the splice and starved av_sync into buffering.
+        // Where NEW starts (see `plan_switch_start`). position_ms is 0-based,
+        // segment times absolute: add the origin.
         let pos = Duration::from_millis(position_ms.load(Ordering::Relaxed)) + origin;
-        let mut new_start = find_segment_index(&new_repr.segments, pos);
-        if new_start + 1 < new_repr.segments.len() {
-            new_start += 1;
-        }
-        // ABR: at the end of OLD's buffer (see `SoftSwitch::at_buffer_end`).
-        // The download gauge is the end of the last segment OLD finished,
-        // i.e. the start of the first one it has not: NEW starts there. OLD
-        // may be halfway through that very segment; it then downloads it
-        // too and that one segment is fetched twice - the decode side cuts
-        // OLD at the boundary either way.
-        if at_buffer_end {
-            let mut frontier_ms = stats.last_decoded_pts_ms.load(Ordering::Relaxed);
-            if let Some(keep) = keep_ahead_ms {
-                // An early splice: the first segment starting at or after
-                // `keep` ahead of the picture, if the buffer reaches past it.
-                let keep_at = pos + Duration::from_millis(keep);
-                let idx = find_segment_index(&new_repr.segments, keep_at);
-                let idx = match new_repr.segments.get(idx) {
-                    Some(s) if s.start_time() < keep_at => idx + 1,
-                    _ => idx,
-                };
-                if let Some(s) = new_repr.segments.get(idx) {
-                    frontier_ms = frontier_ms.min(s.start_time().as_millis() as i64);
-                }
-            }
-            let content_end_ms = new_repr.segments.last().map_or(0, |s| s.end_time().as_millis() as i64);
-            if frontier_ms > 0 && frontier_ms >= content_end_ms {
-                // Everything left is downloaded already: nothing to switch.
-                // (`abr_tick` does not ask for this; a request racing the
-                // last download can.)
+        let plan = plan_switch_start(&SwitchPlanInput {
+            segments: &new_repr.segments,
+            pos,
+            downloaded_to_ms: stats.last_decoded_pts_ms.load(Ordering::Relaxed),
+            at_buffer_end,
+            keep_ahead_ms,
+            moving_up: new_repr.bandwidth > current_repr.bandwidth,
+            new_bandwidth_bps: new_repr.bandwidth,
+            download_bytes_per_sec: measured_download_bytes_per_sec(&stats),
+        });
+        let new_start = match plan {
+            SwitchStart::RestIsBuffered => {
+                // `abr_tick` does not ask for this; a request racing the
+                // last download can.
                 log::info!("[abr] switch to repr {} skipped: the rest of the title is buffered", new_repr.id);
                 continue;
             }
-            if frontier_ms > 0 {
-                let frontier_idx = find_segment_index(&new_repr.segments, Duration::from_millis(frontier_ms as u64));
-                new_start = new_start.max(frontier_idx);
+            SwitchStart::At { index, deferred } => {
+                if let Some(d) = deferred {
+                    log::info!(
+                        "[abr] next boundary is only {}ms away, need ~{}ms to have seg {} ready ({:.1} MiB) — switching one segment later",
+                        d.lead.as_millis(),
+                        d.needed.as_millis(),
+                        index - 1,
+                        d.segment_bytes / (1024.0 * 1024.0)
+                    );
+                }
+                index
             }
-        }
-
-        // The boundary is whatever the MANIFEST says, so we can also CHOOSE
-        // WHICH one. The next boundary can be milliseconds away — the switch
-        // request lands at an arbitrary phase — and getting NEW downloaded and
-        // decrypted in time is not free: a 14 Mbps segment is ~1.5 MB/s of
-        // download plus ~0.7 s of CENC decrypt on a TV SoC. Arriving at the
-        // boundary unprepared is exactly what made an upswitch drop ~10 frames.
-        //
-        // So require real lead, and if the next boundary does not offer it,
-        // take the one after: OLD keeps playing at its current quality, which
-        // is what make-before-break is for. Bounded to one extra segment.
-        //
-        // Only when moving UP. A downswitch is usually the buffer asking for
-        // help, and delaying it by a whole segment is how you turn a quality
-        // drop into a rebuffer.
-        let moving_up = new_repr.bandwidth > current_repr.bandwidth;
-        if moving_up {
-            let boundary_at = new_repr
-                .segments
-                .get(new_start)
-                .map(|seg| seg.start_time())
-                .unwrap_or(pos);
-            let lead = boundary_at.saturating_sub(pos);
-            // Bytes from the manifest (bandwidth x segment duration), turned
-            // into time by the two rates that actually bound us.
-            let seg_secs = new_repr
-                .segments
-                .get(new_start)
-                .map(|seg| (seg.end_time().saturating_sub(seg.start_time())).as_secs_f64())
-                .unwrap_or(0.0);
-            let bytes = new_repr.bandwidth as f64 / 8.0 * seg_secs;
-            let dl_secs = bytes / measured_download_bytes_per_sec(&stats).max(1.0);
-            let prep_secs = bytes / DECRYPT_BYTES_PER_SEC;
-            let needed = Duration::from_secs_f64((dl_secs + prep_secs) * 1.3);
-            if lead < needed && new_start + 1 < new_repr.segments.len() {
-                log::info!(
-                    "[abr] next boundary is only {}ms away, need ~{}ms to have                      seg {} ready ({:.1} MiB) — switching one segment later",
-                    lead.as_millis(),
-                    needed.as_millis(),
-                    new_start,
-                    bytes / (1024.0 * 1024.0)
-                );
-                new_start += 1;
-            }
-        }
+        };
 
         let boundary_ahead_ms = new_repr
             .segments
@@ -710,7 +790,6 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
         // the warm decode below now would keep a second decoder alive beside
         // OLD for the whole buffer, 30 s and more.
         if at_buffer_end && boundary_ms != 0 {
-            const SWITCH_LEAD_MS: u64 = 5_000;
             loop {
                 if let Some(held) = &held {
                     held.store(old_ahead_segments(&new_repr.segments), Ordering::Relaxed);
@@ -843,27 +922,7 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
         } else {
             None
         };
-        // Begin the swap a touch before the boundary so NEW's first GOP is
-        // decoded by the time OLD's buffered tail drains.
-        const BOUNDARY_LEAD_MS: u64 = 150;
-        // Never wait forever (e.g. OLD stalls) — cap and switch anyway.
-        //
-        // Not at the end of the buffer: OLD has nothing past the boundary
-        // there, so a stalled or failed OLD ends the wait by itself (its
-        // decode runs out of segments, or fails: both resolve `cur_handle`,
-        // and the tail wait below is bounded). The cap would only fire on a
-        // pause, and "switching mid-segment" then puts NEW's first frame
-        // seconds ahead of the picture - frozen until the playhead got there.
-        const MAX_BOUNDARY_WAIT: Duration = Duration::from_secs(15);
         let wait_start = Instant::now();
-        // At the end of the buffer OLD's decode ends by itself: it has fed
-        // its last segment, while the frames it decoded (~0.3 s) are still on
-        // their way to the screen. Tearing down there would drop its codec,
-        // and on the direct path the frames with it - so keep waiting for
-        // the picture, for as long as the picture moves. The frames still in
-        // the codec may never come out without more input, so a picture
-        // standing still for TAIL_STALL ends the wait (and a pause).
-        const TAIL_STALL: Duration = Duration::from_millis(500);
         let mut tail_pos = u64::MAX;
         let mut tail_moved = Instant::now();
         while boundary_ms != 0 && (!old_done || (at_buffer_end && old_error.is_none())) {
@@ -1215,5 +1274,104 @@ mod failure_log_tests {
         assert!(s.starts_with("decoder output (MediaCodec): -10000 | gave up after 2 failure(s)"), "{s}");
         assert!(s.contains("#1 at 12s: decoder configure (MediaCodec, c2.x.hevc)"), "{s}");
         assert!(!s.contains("#2"), "{s}");
+    }
+}
+
+#[cfg(test)]
+mod switch_plan_tests {
+    use super::*;
+
+    /// 4 s segments over 0..120 s.
+    fn segs() -> Vec<Segment> {
+        (0..30)
+            .map(|i| {
+                Segment::new(&String::new(), &String::new(), 0, 0, Some(i * 4000), Some(i * 4000 + 4000), Some(1000))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    fn input(segments: &[Segment], pos_s: f64) -> SwitchPlanInput<'_> {
+        SwitchPlanInput {
+            segments,
+            pos: Duration::from_secs_f64(pos_s),
+            downloaded_to_ms: 0,
+            at_buffer_end: false,
+            keep_ahead_ms: None,
+            moving_up: false,
+            new_bandwidth_bps: 8_000_000,
+            // A fast link: the lead rule does not move anything.
+            download_bytes_per_sec: 100e6,
+        }
+    }
+
+    fn at(index: usize) -> SwitchStart {
+        SwitchStart::At { index, deferred: None }
+    }
+
+    #[test]
+    fn plain_switch_takes_the_next_boundary() {
+        let s = segs();
+        // Picture at 9.5 s, in segment 2 (8..12): NEW starts at segment 3.
+        assert_eq!(plan_switch_start(&input(&s, 9.5)), at(3));
+        // In the last segment there is no next one.
+        assert_eq!(plan_switch_start(&input(&s, 118.0)), at(29));
+    }
+
+    #[test]
+    fn at_buffer_end_starts_where_the_download_stopped() {
+        let s = segs();
+        let i = SwitchPlanInput { at_buffer_end: true, downloaded_to_ms: 40_000, ..input(&s, 9.5) };
+        assert_eq!(plan_switch_start(&i), at(10));
+        // Unknown gauge: the next boundary.
+        let i = SwitchPlanInput { at_buffer_end: true, ..input(&s, 9.5) };
+        assert_eq!(plan_switch_start(&i), at(3));
+        // Everything downloaded: nothing to switch.
+        let i = SwitchPlanInput { at_buffer_end: true, downloaded_to_ms: 120_000, ..input(&s, 100.0) };
+        assert_eq!(plan_switch_start(&i), SwitchStart::RestIsBuffered);
+    }
+
+    #[test]
+    fn keep_ahead_splices_inside_the_buffer() {
+        let s = segs();
+        // Picture at 10 s, downloaded to 40 s, keep 20 s: 30 s falls inside
+        // segment 7 (28..32), so the splice is the next boundary, segment 8.
+        let i = SwitchPlanInput {
+            at_buffer_end: true,
+            downloaded_to_ms: 40_000,
+            keep_ahead_ms: Some(20_000),
+            ..input(&s, 10.0)
+        };
+        assert_eq!(plan_switch_start(&i), at(8));
+        // A keep past the download frontier changes nothing.
+        let i = SwitchPlanInput { keep_ahead_ms: Some(50_000), ..i };
+        assert_eq!(plan_switch_start(&i), at(10));
+    }
+
+    #[test]
+    fn an_up_switch_skips_a_boundary_it_cannot_make() {
+        let s = segs();
+        // 14 Mbps, 4 s segments = 7 MB; at 2 MB/s that is 3.5 s of download
+        // (+ decrypt, × 1.3). The next boundary is 0.5 s away: one later.
+        let i = SwitchPlanInput {
+            moving_up: true,
+            new_bandwidth_bps: 14_000_000,
+            download_bytes_per_sec: 2e6,
+            ..input(&s, 11.5)
+        };
+        match plan_switch_start(&i) {
+            SwitchStart::At { index: 4, deferred: Some(d) } => {
+                assert_eq!(d.lead, Duration::from_millis(500));
+                assert!(d.needed > Duration::from_secs(4), "{:?}", d.needed);
+            }
+            other => panic!("{other:?}"),
+        }
+        // The same down-switch keeps the close boundary.
+        let i = SwitchPlanInput { moving_up: false, ..i };
+        assert_eq!(plan_switch_start(&i), at(3));
+        // Bounded to one segment: the last segment cannot move further.
+        let i = SwitchPlanInput { moving_up: true, ..input(&s, 115.5) };
+        let i = SwitchPlanInput { new_bandwidth_bps: 14_000_000, download_bytes_per_sec: 2e6, ..i };
+        assert_eq!(plan_switch_start(&i), at(29));
     }
 }
