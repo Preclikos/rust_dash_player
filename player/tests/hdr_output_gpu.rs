@@ -227,7 +227,11 @@ fn assert_grey(rgb: [f32; 3], want: f64, tol: f64, what: &str) {
 #[test]
 fn hdr_output_shader_lands_on_reference_white() {
     let Some((dev, queue)) = device() else {
-        eprintln!("no GPU adapter — skipping");
+        // Same rule as the crate's test_support::skip_without_hw.
+        if std::env::var_os("PLAYER_TEST_REQUIRE_HW").is_some() {
+            panic!("no GPU adapter, and PLAYER_TEST_REQUIRE_HW is set");
+        }
+        eprintln!("SKIP: no GPU adapter");
         return;
     };
     let white = pq(203.0);

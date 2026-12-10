@@ -3,9 +3,8 @@
 # that reach for something the browser build can't have (a thread, a
 # blocking call, `std::time::Instant`, a native-only dependency).
 #
-# Only a compile check + the engine's unit tests on the host. Playback
-# itself is verified by hand in a browser (platform/web/README.md); a
-# headless WebCodecs/WebGPU harness is a later step.
+# A compile check only; the engine's tests run in unit-tests.yml. Playback
+# itself is verified by hand in a browser (platform/web/README.md).
 name: web-check
 
 on:

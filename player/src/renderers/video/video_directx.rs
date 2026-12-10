@@ -1317,13 +1317,13 @@ mod tests {
         import: impl Fn(&ID3D11Device, &ID3D11DeviceContext, &ID3D11Texture2D) -> wgpu::Texture,
     ) {
         let Some((d3d, ctx)) = d3d11_on(luid) else {
-            eprintln!("SKIP: no D3D11 device on the renderer's adapter");
+            crate::test_support::skip_without_hw("no D3D11 device on the renderer's adapter");
             return;
         };
         for k in 0..6 {
             let want = nv12_pattern(k);
             let Some(src) = nv12_texture(&d3d, &want) else {
-                eprintln!("SKIP: driver can't create an NV12 shader-resource texture");
+                crate::test_support::skip_without_hw("driver can't create an NV12 shader-resource texture");
                 return;
             };
             let tex = import(&d3d, &ctx, &src);
@@ -1339,11 +1339,11 @@ mod tests {
     #[test]
     fn d3d11_frames_import_into_vulkan_byte_exact() {
         let Some((dev, queue)) = wgpu_device(wgpu::Backends::VULKAN, wgpu::Features::VULKAN_EXTERNAL_MEMORY_WIN32) else {
-            eprintln!("SKIP: no Vulkan adapter with NV12 + external memory");
+            crate::test_support::skip_without_hw("no Vulkan adapter with NV12 + external memory");
             return;
         };
         let Some(luid) = vulkan_adapter_luid(&dev) else {
-            eprintln!("SKIP: Vulkan driver reports no LUID");
+            crate::test_support::skip_without_hw("Vulkan driver reports no LUID");
             return;
         };
         run(&dev, &queue, luid, |d3d, ctx, src| {

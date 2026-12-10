@@ -25,7 +25,7 @@ Linux yet.
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 git clone https://github.com/Preclikos/rust_dash_player.git && cd rust_dash_player
-cargo test -p player --lib                   # 186 tests must pass
+cargo test -p player --lib --tests           # all must pass (CI: unit-tests.yml)
 vainfo                                        # must list an HEVC decode profile
 ```
 

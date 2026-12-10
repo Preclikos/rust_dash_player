@@ -2886,7 +2886,7 @@ mod gpu_tests {
     #[test]
     fn cue_texture_is_reused_and_nothing_but_ink_changes_the_picture() {
         let Some((dev, queue)) = device() else {
-            eprintln!("SKIP: no GPU adapter");
+            crate::test_support::skip_without_hw("no GPU adapter");
             return;
         };
         let overlay = SubtitleOverlay::new(Arc::clone(&dev), Arc::clone(&queue), wgpu::TextureFormat::Rgba8Unorm);
@@ -3015,7 +3015,7 @@ mod gpu_tests {
     #[test]
     fn ass_frames_are_drawn_where_the_script_puts_them() {
         let Some((dev, queue)) = device() else {
-            eprintln!("SKIP: no GPU adapter");
+            crate::test_support::skip_without_hw("no GPU adapter");
             return;
         };
         let overlay = SubtitleOverlay::new(Arc::clone(&dev), Arc::clone(&queue), wgpu::TextureFormat::Rgba8Unorm);
@@ -3037,7 +3037,7 @@ mod gpu_tests {
     #[test]
     fn gpu_mask_frames_match_the_cpu_composite() {
         let Some((dev, queue)) = device() else {
-            eprintln!("SKIP: no GPU adapter");
+            crate::test_support::skip_without_hw("no GPU adapter");
             return;
         };
         // Borders, shadows, transparency, a karaoke split (two colours from
@@ -3237,7 +3237,7 @@ mod gpu_tests {
     #[test]
     fn animated_ass_frames_follow_the_playhead() {
         let Some((dev, queue)) = device() else {
-            eprintln!("SKIP: no GPU adapter");
+            crate::test_support::skip_without_hw("no GPU adapter");
             return;
         };
         let overlay = SubtitleOverlay::new(Arc::clone(&dev), Arc::clone(&queue), wgpu::TextureFormat::Rgba8Unorm);

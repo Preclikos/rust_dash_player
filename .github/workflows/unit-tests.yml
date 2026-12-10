@@ -1,0 +1,73 @@
+# Unit and integration tests of the engine and the bridge on the host.
+#
+# Separate from conformance.yml on purpose: release publishing is gated on
+# conformance (scripts/ci/require-green.sh), and these tests have not been
+# run on the Linux runner before. Once this workflow has been green for a
+# while, fold it into conformance.yml so it gates releases too.
+#
+# Tests that need a GPU or a hardware decoder skip themselves when the
+# runner has none (test_support::skip_without_hw). Set PLAYER_TEST_REQUIRE_HW
+# on a runner known to have one to turn those skips into failures.
+name: unit-tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "player/**"
+      - "bridge/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - ".github/workflows/unit-tests.yml"
+  push:
+    branches: [master]
+    paths:
+      - "player/**"
+      - "bridge/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - ".github/workflows/unit-tests.yml"
+
+jobs:
+  linux:
+    runs-on: [self-hosted, Linux]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Ensure rust toolchain
+        run: |
+          set -e
+          if ! command -v "$HOME/.cargo/bin/cargo" >/dev/null; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Report rust toolchain
+        run: |
+          set -e
+          rustup show active-toolchain
+          rustc --version
+
+      # Same vendored FFmpeg as conformance.yml (kept outside the workspace,
+      # which checkout cleans).
+      - name: Vendored FFmpeg (player toolchain)
+        run: |
+          set -e
+          PLAYER_DIR="$HOME/rust-dash-player-ffmpeg"
+          if [ ! -d "$PLAYER_DIR/.git" ]; then
+            git clone --depth 1 https://github.com/Preclikos/rust_dash_player.git "$PLAYER_DIR"
+          fi
+          (cd "$PLAYER_DIR" && bash player/scripts/build-ffmpeg.sh linux) || true
+          PREFIX="$PLAYER_DIR/player/vendor/linux-x64"
+          test -f "$PREFIX/lib/pkgconfig/libavcodec.pc" || { echo "vendored FFmpeg build failed"; exit 1; }
+          {
+            echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig"
+            echo "LD_LIBRARY_PATH=$PREFIX/lib"
+          } >> "$GITHUB_ENV"
+
+      - name: Engine tests (unit + player/tests)
+        run: cargo test -p player --lib --tests
+
+      - name: Bridge tests
+        run: cargo test -p bridge

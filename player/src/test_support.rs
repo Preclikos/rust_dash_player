@@ -70,3 +70,17 @@ impl crate::renderers::VideoSink for NullVideoSink {
         async {}
     }
 }
+
+/// Env var that turns a hardware test's skip into a failure.
+pub(crate) const REQUIRE_HW_ENV: &str = "PLAYER_TEST_REQUIRE_HW";
+
+/// A test that needs a GPU or a hardware decoder found none. Locally that is
+/// a skip (printed, the test passes); with [`REQUIRE_HW_ENV`] set — a runner
+/// known to have the hardware — it fails, so a green run means the hardware
+/// path was really exercised.
+pub(crate) fn skip_without_hw(what: &str) {
+    if std::env::var_os(REQUIRE_HW_ENV).is_some() {
+        panic!("{what}, and {REQUIRE_HW_ENV} is set");
+    }
+    eprintln!("SKIP: {what}");
+}

@@ -692,11 +692,7 @@ mod tests {
                 // Cleanup happens via Drop.
             }
             Err(e) => {
-                eprintln!(
-                    "hw_device_create: skipping live-driver check — {} \
-                     (headless / no GPU is OK here)",
-                    e
-                );
+                crate::test_support::skip_without_hw(&format!("no hw device for the live-driver check: {e}"));
             }
         }
     }
@@ -708,7 +704,7 @@ mod tests {
         // any size up to the texture limit and fail only when decoding.
         use crate::decoders::support::VideoNeed;
         let Some(probe) = VideoProbe::open() else {
-            eprintln!("video_probe: skipping live-driver check (no hw device)");
+            crate::test_support::skip_without_hw("no hw device for the video probe");
             return;
         };
         let fhd = VideoNeed::from_codecs("hvc1.1.6.L120.90", 1920, 1080, Some(25.0)).unwrap();

@@ -14,10 +14,10 @@ use std::ffi::{CStr, CString};
 
 #[test]
 fn ffmpeg_version_is_in_7_x_series() {
-    // The player crate (and the ffmpeg-next 7.1 wrapper it pulls)
-    // expects the 7.x ABI surface. Anything else means cargo linked
-    // against a wrong system lib; the rest of this test file would
-    // give misleading results.
+    // player/scripts/build-ffmpeg.sh builds FFmpeg 7.1 and the ffmpeg-next
+    // 9.0 bindings are generated against those headers. Anything else
+    // means cargo linked against a wrong system lib; the rest of this test
+    // file would give misleading results.
     let v = unsafe { CStr::from_ptr(sys::av_version_info()) }
         .to_str()
         .expect("av_version_info should return UTF-8");

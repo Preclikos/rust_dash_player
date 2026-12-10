@@ -130,7 +130,11 @@ fn rect_clip_and_drawing() {
     assert_eq!((imgs[1].dst_x, imgs[1].dst_y, imgs[1].w, imgs[1].h), (400, 0, 100, 100));
 }
 
+/// Real fansub scripts render without dropping every event. The scripts are
+/// not redistributable, so they are not in git: put them in `docs/` and run
+/// `cargo test -p player --lib real_fansub -- --ignored`.
 #[test]
+#[ignore = "needs the fansub scripts in docs/ (not in git)"]
 fn real_fansub_frames_render() {
     for (file, t) in [
         ("Mushoku Tensei S3 - 01_Subtitles01.ENG.ass", 165_000),
@@ -138,7 +142,7 @@ fn real_fansub_frames_render() {
         ("Mushoku Tensei S3 - 01_Subtitles02.CZE.ass", 170_000),
     ] {
         let path = format!("{}/../docs/{file}", env!("CARGO_MANIFEST_DIR"));
-        let Ok(body) = std::fs::read_to_string(&path) else { continue };
+        let body = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
         let s = Arc::new(parse(&body).unwrap());
         let mut r = AssRenderer::new();
         let active: Vec<usize> = (0..s.events.len()).collect();
