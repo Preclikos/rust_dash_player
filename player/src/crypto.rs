@@ -716,3 +716,208 @@ pub struct TrackCrypto {
     pub kid: [u8; 16],
     pub iv_size: usize,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An MP4 box: big-endian size, type, body.
+    fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(kind);
+        v.extend_from_slice(body);
+        v
+    }
+
+    fn h(s: &str) -> Vec<u8> {
+        hex::decode(s).unwrap()
+    }
+
+    // NIST SP 800-38A, F.5.1 CTR-AES128: the first two blocks.
+    const KEY: &str = "2b7e151628aed2a6abf7158809cf4f3c";
+    const IV: &str = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff";
+    const PT: &str = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51";
+    const CT: &str = "874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff";
+    const KID: [u8; 16] = [7; 16];
+
+    fn decryptor() -> ClearKeyDecryptor {
+        ClearKeyDecryptor::new(HashMap::from([(KID, h(KEY).try_into().unwrap())]))
+    }
+
+    fn iv() -> [u8; 16] {
+        h(IV).try_into().unwrap()
+    }
+
+    #[test]
+    fn whole_sample_decrypts_to_the_nist_plaintext() {
+        let mut data = h(CT);
+        decryptor().decrypt_sample(&KID, &iv(), &mut data, &[]).unwrap();
+        assert_eq!(data, h(PT));
+    }
+
+    #[test]
+    fn subsamples_leave_clear_runs_alone_and_continue_the_counter() {
+        // [5 clear][block 1][3 clear][block 2]: CENC runs the counter over
+        // the protected bytes as if they were contiguous.
+        let (ct, pt) = (h(CT), h(PT));
+        let mut data = Vec::new();
+        data.extend_from_slice(b"CLEAR");
+        data.extend_from_slice(&ct[..16]);
+        data.extend_from_slice(b"hdr");
+        data.extend_from_slice(&ct[16..]);
+        decryptor().decrypt_sample(&KID, &iv(), &mut data, &[(5, 16), (3, 16)]).unwrap();
+        assert_eq!(&data[..5], b"CLEAR");
+        assert_eq!(&data[5..21], &pt[..16]);
+        assert_eq!(&data[21..24], b"hdr");
+        assert_eq!(&data[24..], &pt[16..]);
+    }
+
+    #[test]
+    fn subsamples_past_the_sample_are_an_error() {
+        let mut data = vec![0u8; 20];
+        assert!(decryptor().decrypt_sample(&KID, &iv(), &mut data, &[(4, 17)]).is_err());
+        assert_eq!(protected_spans(&[(2, 3), (1, 0), (0, 4)], 10).unwrap(), vec![(2, 5), (6, 10)]);
+        // A clear run near u16::MAX with a huge encrypted count saturates
+        // instead of wrapping into bounds.
+        assert!(protected_spans(&[(u16::MAX, u32::MAX)], 100).is_err());
+    }
+
+    #[test]
+    fn a_missing_key_is_an_error_not_a_panic() {
+        let mut data = h(CT);
+        let err = decryptor().decrypt_sample(&[9; 16], &iv(), &mut data, &[]).unwrap_err();
+        assert!(err.to_string().contains("no key"), "{err}");
+    }
+
+    #[test]
+    fn from_hex_rejects_wrong_lengths() {
+        let ok = ClearKeyDecryptor::from_hex(HashMap::from([(hex::encode(KID), KEY.to_string())])).unwrap();
+        assert_eq!(ok.raw_key(&KID), Some(h(KEY).try_into().unwrap()));
+        assert!(ClearKeyDecryptor::from_hex(HashMap::from([("abcd".into(), KEY.into())])).is_err());
+        assert!(ClearKeyDecryptor::from_hex(HashMap::from([(hex::encode(KID), "zz".into())])).is_err());
+    }
+
+    #[test]
+    fn box_walk_stops_at_hostile_sizes() {
+        let mut data = bx(b"free", &[0; 4]);
+        data.extend(bx(b"moov", b"body"));
+        assert_eq!(find_top_box(&data, b"moov"), Some(&b"body"[..]));
+        // A size past the end, a size below the header: no box, no panic.
+        let mut bad = data.clone();
+        bad[3] = 0xff;
+        assert_eq!(find_top_box(&bad, b"moov"), None);
+        let mut tiny = data.clone();
+        tiny[3] = 4;
+        assert_eq!(find_top_box(&tiny, b"moov"), None);
+        assert_eq!(find_top_box(&[0, 0, 0], b"moov"), None);
+        assert_eq!(find_descendant(&[0xff; 12], b"tenc"), None);
+    }
+
+    fn init_with(inner: Vec<u8>) -> Vec<u8> {
+        bx(b"moov", &bx(b"trak", &inner))
+    }
+
+    #[test]
+    fn tenc_both_editions() {
+        let kid: Vec<u8> = (1..=16).collect();
+        // Third edition: FullBox(4) reserved(1) crypt/skip(1) isProtected(1) iv_size(1) KID.
+        let mut third = vec![1, 0, 0, 0, 0, 0, 1, 8];
+        third.extend(&kid);
+        let t = parse_tenc(&init_with(bx(b"tenc", &third))).unwrap();
+        assert_eq!((t.default_iv_size, t.default_kid.to_vec()), (8, kid.clone()));
+        // Second edition: FullBox(4) reserved(3) isProtected(1) iv_size(1) KID.
+        let mut second = vec![0, 0, 0, 0, 0, 0, 0, 1, 16];
+        second.extend(&kid);
+        let t = parse_tenc(&init_with(bx(b"tenc", &second))).unwrap();
+        assert_eq!((t.default_iv_size, t.default_kid.to_vec()), (16, kid));
+        assert!(parse_tenc(&init_with(bx(b"tenc", &[0; 10]))).is_none());
+    }
+
+    fn segment_with_senc(senc: &[u8]) -> Vec<u8> {
+        bx(b"moof", &bx(b"traf", &bx(b"senc", senc)))
+    }
+
+    #[test]
+    fn senc_with_and_without_subsamples() {
+        // flags 0x2 = subsamples; two samples, 8-byte IVs.
+        let mut body = vec![0, 0, 0, 2, 0, 0, 0, 2];
+        body.extend([1; 8]);
+        body.extend([0, 2, 0, 5, 0, 0, 0, 100, 0, 3, 0, 0, 0, 7]);
+        body.extend([2; 8]);
+        body.extend([0, 1, 0, 0, 0, 0, 0, 16]);
+        let e = parse_senc(&segment_with_senc(&body), 8).unwrap();
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].iv[..8], [1; 8]);
+        assert_eq!(e[0].iv[8..], [0; 8], "an 8-byte IV is zero-padded");
+        assert_eq!(e[0].subsamples, vec![(5, 100), (3, 7)]);
+        assert_eq!(e[1].subsamples, vec![(0, 16)]);
+
+        let mut plain = vec![0, 0, 0, 0, 0, 0, 0, 1];
+        plain.extend([9; 16]);
+        let e = parse_senc(&segment_with_senc(&plain), 16).unwrap();
+        assert_eq!((e[0].iv, e[0].subsamples.is_empty()), ([9; 16], true));
+    }
+
+    #[test]
+    fn senc_truncated_or_oversized_is_none() {
+        // Claims 1000 samples, holds one.
+        let mut body = vec![0, 0, 0, 0, 0, 0, 0x03, 0xe8];
+        body.extend([1; 8]);
+        assert!(parse_senc(&segment_with_senc(&body), 8).is_none());
+        // Subsample count past the end.
+        let mut body = vec![0, 0, 0, 2, 0, 0, 0, 1];
+        body.extend([1; 8]);
+        body.extend([0, 9, 0, 1]);
+        assert!(parse_senc(&segment_with_senc(&body), 8).is_none());
+        // An IV size over 16 from a malformed tenc.
+        assert!(parse_senc(&segment_with_senc(&[0, 0, 0, 0, 0, 0, 0, 1]), 17).is_none());
+    }
+
+    #[test]
+    fn hvcc_nal_arrays_and_bit_depth() {
+        let mut hvcc = vec![0u8; 23];
+        hvcc[17] = 0xfa; // bitDepthLumaMinus8 = 2 → 10 bit
+        hvcc[22] = 2; // two arrays
+        hvcc.extend([0x20, 0, 1, 0, 3, 0x40, 1, 2]); // VPS
+        hvcc.extend([0x21, 0, 2, 0, 1, 0x42, 0, 2, 0x43, 9]); // two SPS
+        let init = init_with(bx(b"hvcC", &hvcc));
+        assert_eq!(parse_hvcc_nalus(&init).unwrap(), vec![vec![0x40, 1, 2], vec![0x42], vec![0x43, 9]]);
+        assert_eq!(parse_hvcc_bit_depth(&init), Some(10));
+        assert_eq!(parse_hvcc_record(&init).map(|r| r.len()), Some(hvcc.len()));
+        // A NAL length past the end.
+        let mut cut = hvcc.clone();
+        cut.truncate(hvcc.len() - 1);
+        assert!(parse_hvcc_nalus(&init_with(bx(b"hvcC", &cut))).is_none());
+    }
+
+    #[test]
+    fn dolby_vision_profile_8_1() {
+        // Profile 8, level 6, RPU + BL, compatibility 1 (HDR10).
+        let dv = [1, 0, (8 << 1) | (6 >> 5), ((6 & 0x1f) << 3) | 0b101, 1 << 4, 0, 0, 0];
+        let c = parse_dovi_config(&init_with(bx(b"dvvC", &dv))).unwrap();
+        assert_eq!(
+            c,
+            DoviConfig { profile: 8, level: 6, rpu_present: true, el_present: false, bl_present: true, bl_signal_compatibility_id: 1 }
+        );
+        assert_eq!(parse_dovi_record(&init_with(bx(b"dvcC", &dv))).map(|(k, _)| k), Some(*b"dvcC"));
+    }
+
+    #[test]
+    fn aac_lc_48k_stereo_from_esds() {
+        // AudioSpecificConfig 0x11 0x90: AAC-LC (2), 48 kHz (index 3), 2 channels.
+        let dsi = [0x05, 2, 0x11, 0x90];
+        let mut dcd = vec![0x04, (13 + dsi.len()) as u8, 0x40, 0x15];
+        dcd.extend([0; 11]);
+        dcd.extend(dsi);
+        let mut es = vec![0x03, (3 + dcd.len()) as u8, 0, 1, 0];
+        es.extend(&dcd);
+        let mut esds = vec![0, 0, 0, 0];
+        esds.extend(&es);
+        let c = parse_aac_config(&init_with(bx(b"esds", &esds))).unwrap();
+        assert_eq!((c.profile, c.freq_index, c.chan_conf), (2, 3, 2));
+        // A descriptor size past the end.
+        let n = esds.len();
+        esds[5] = 0x7f;
+        assert!(parse_aac_config(&init_with(bx(b"esds", &esds[..n]))).is_none());
+    }
+}
