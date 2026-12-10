@@ -689,10 +689,10 @@ pub fn event_to_json(ev: &PlayerEvent) -> String {
             buffered_ahead_secs,
             bandwidth_bps,
         } => format!(
-            r#"{{"type":"position","position_ms":{},"duration_ms":{},"buffered_ahead_secs":{:.3},"bandwidth_bps":{}}}"#,
+            r#"{{"type":"position","position_ms":{},"duration_ms":{},"buffered_ahead_secs":{},"bandwidth_bps":{}}}"#,
             position.as_millis(),
             duration.as_millis(),
-            buffered_ahead_secs,
+            jnum(*buffered_ahead_secs as f64, 3),
             bandwidth_bps
         ),
         PlayerEvent::TrackChanged { kind, info } => format!(
@@ -744,7 +744,7 @@ pub fn event_to_json(ev: &PlayerEvent) -> String {
             // after an audio track switch, rather than trusting that a clean
             // event sequence means audible audio.
             let peak = audio_peak_db
-                .map(|p| format!("[{:.1},{:.1}]", p[0], p[1]))
+                .map(|p| format!("[{},{}]", jnum(p[0] as f64, 1), jnum(p[1] as f64, 1)))
                 .unwrap_or_else(|| "null".to_string());
             format!(
                 r#"{{"type":"stats","position_ms":{},"frames_decoded":{},"frames_dropped":{},"frames_late":{},"audio_underruns":{},"net_stall_ms":{},"decoder":{},"width":{},"height":{},"av_drift_ms":{},"video_buffer_ahead_ms":{},"audio_buffer_ahead_ms":{},"video_segment":{},"stall_events":{},"pipeline_retries":{},"render_gap_max_ms":{},"judder_frames":{},"int_lt25":{},"int_25_41":{},"int_42_58":{},"int_gt58":{},"bandwidth_bps":{},"audio_peak_db":{}}}"#,
@@ -901,6 +901,17 @@ fn error_kind(k: &player::PlayerErrorKind) -> String {
     }
 }
 
+/// A JSON number with `decimals` places; `null` for NaN and infinities,
+/// which `format!` would print as `NaN` / `inf` — not JSON, and a host's
+/// parser would drop the whole event.
+fn jnum(v: f64, decimals: usize) -> String {
+    if v.is_finite() {
+        format!("{v:.decimals$}")
+    } else {
+        "null".to_string()
+    }
+}
+
 /// Minimal JSON string escaper — wraps `s` in quotes and escapes the control
 /// set. Avoids a `serde` dependency for the handful of strings we emit.
 fn jstr(s: &str) -> String {
@@ -920,3 +931,6 @@ fn jstr(s: &str) -> String {
     out.push('"');
     out
 }
+
+#[cfg(test)]
+mod tests;

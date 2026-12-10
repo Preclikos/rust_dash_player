@@ -13,3 +13,7 @@ player = { path = "../player" }
 tokio = { version = "1.52", features = ["rt", "macros", "sync"] }
 async-trait = "0.1"
 log = "0.4"
+
+[dev-dependencies]
+# Tests parse the hand-built event JSON with a real parser.
+serde_json = "1"
