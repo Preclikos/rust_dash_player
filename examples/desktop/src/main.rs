@@ -355,7 +355,7 @@ async fn run_console(player: Player) {
     println!("  s <i>    — pick video quality (SOFT switch — tests ABR supervisor swap)");
     println!("  a <i>    — pick audio track");
     println!("  t <i>    — pick a manifest subtitle track; t off — subtitles off");
-    println!("  abr on   — enable bandwidth-EWMA ABR (safety_factor=1.25)");
+    println!("  abr on   — enable ABR (the bridge's safety factor, {})", bridge::ABR_SAFETY_FACTOR);
     println!("  abr off  — disable ABR (Manual)");
     println!("  p        — pause / resume (also: space in the window)");
     println!("  spatial on|off — Windows 7.1 spatial-sound output (default on)");
@@ -454,9 +454,9 @@ async fn run_console(player: Player) {
             "abr" => match arg {
                 Some("on") => {
                     player.set_abr_strategy(player::AbrStrategy::BandwidthEwma {
-                        safety_factor: 1.25,
+                        safety_factor: bridge::ABR_SAFETY_FACTOR,
                     });
-                    println!("ABR enabled (BandwidthEwma, safety_factor=1.25)");
+                    println!("ABR enabled (BandwidthEwma, safety_factor={})", bridge::ABR_SAFETY_FACTOR);
                 }
                 Some("off") => {
                     player.set_abr_strategy(player::AbrStrategy::Manual);

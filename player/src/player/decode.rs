@@ -10,8 +10,8 @@ use super::*;
 /// Hand-over slot for an ABR switch that keeps the hardware decoder.
 ///
 /// Where two decoders cannot run side by side (Android direct mode, Apple),
-/// a switch used to drop OLD's decoder and build NEW's: a 300-400 ms hole
-/// with nothing to show. The supervisor now [`request`](Self::request)s the
+/// dropping OLD's decoder and building NEW's leaves a 300-400 ms hole with
+/// nothing to show. So the supervisor [`request`](Self::request)s the
 /// running pipeline's decoder; when that pipeline's decode task ends, the
 /// decoder is parked here instead of dropped, and NEW tries
 /// [`HwVideoDecoder::try_reconfigure`] on it before building a new one.
@@ -221,8 +221,8 @@ pub(super) fn prepare_segment(
 ///
 /// This is the one copy of a segment the pipeline makes: the mp4 parser wants
 /// init + media contiguous and CENC decrypts in place, so the segment needs a
-/// writable buffer of its own. (The audio path used to clone the init and
-/// extend it, which reallocated and copied the whole segment a second time.)
+/// writable buffer of its own. Sized once, so extending it never reallocates
+/// and copies the segment a second time.
 fn with_init(init_data: &[u8], segment: &[u8]) -> Vec<u8> {
     let mut data = Vec::with_capacity(init_data.len() + segment.len());
     data.extend_from_slice(init_data);
@@ -246,10 +246,9 @@ fn prepare_blocking(
     let t_parse = Instant::now();
     let sample_info = mp4_sample_table(&data_vec)?;
     let parse_ms = t_parse.elapsed().as_millis();
-    // DIAG (verbose only): which third of prepare() actually costs,
-    // per segment size. Answers "is this the AES or not" without
-    // guessing - it was the AES, at ~16 MiB/s.
-    if copy_ms + dec_ms + parse_ms > 30 {
+    // Debug log: where a slow segment preparation goes (copy, decrypt,
+    // sample-table parse), per segment size.
+    if copy_ms + dec_ms + parse_ms > super::net_io::SLOW_PREPARE_LOG_MS {
         log::debug!(
             "[prep] segment {} {} KiB: copy {}ms decrypt {}ms parse {}ms",
             segment.id,
@@ -681,9 +680,9 @@ pub(super) async fn drain_video_decoder(
                 // run ahead to the target while the pipeline is still starting
                 // (a passthrough track takes 1-2 s to begin playing), and
                 // `video_ready` fires on the first frame that will really be
-                // shown. The sync loop used to discard them after the audio
-                // clock had already started, so the first picture came 300-700
-                // ms late and the LATE drain threw frames away. While dropping,
+                // shown. Discarded in the sync loop instead, after the audio
+                // clock has started, the first picture comes 300-700 ms late
+                // and the LATE drain throws frames away. While dropping,
                 // the start fast-path is off: the first kept frame is mid-GOP.
                 let discard_below = stats.video_discard_below_us.load(Ordering::Relaxed);
                 let discarding = discard_below > 0 && !*first_frame_signaled;

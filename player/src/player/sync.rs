@@ -116,9 +116,9 @@ pub(super) fn report_starvation(
 
 
 pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
-    // DIAG: pipeline generation id (one per play-loop (re)build). Tags HEALTH +
-    // start/exit so concurrent vsync loops (a superseded generation that didn't
-    // tear down) are visible in logcat — see ABR_REBUILD_ORPHANED_DOWNLOADER.
+    // Pipeline generation id (one per play-loop (re)build). Tags HEALTH and
+    // start/exit, so a superseded generation that did not tear down shows up
+    // as a second vsync loop in the logs.
     gen: u64,
     start_time: Arc<Instant>,
     // 0-based media position playback starts at (the requested seek/resume
@@ -817,9 +817,9 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
         }
         frame.desired_present_ns = stamp_ns;
 
-        // DIAG (#23): first few frames' pacing — tells us whether the direct
-        // pipeline renders promptly (releasing codec buffers) or schedules
-        // present far in the future (buffers stay captive → dequeue_input stall).
+        // Debug log, first frames' pacing: whether the pipeline renders
+        // promptly (releasing codec buffers) or schedules the present far
+        // ahead (buffers stay captive and dequeue_input stalls).
         if frame_idx < 3 {
             log::debug!(
                 "[vsync] frame #{} pts_ms={} elapsed_ms={} pts_rel_ms={} pts_to_go_ms={} origin={}",
@@ -842,8 +842,8 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
         // as a permanent "drift" even though lip-sync is exact.
         // Android measures at the frame's present time, not the wake-up: the
         // release lead (how early we wake) changes at run time — display
-        // timing after an AFR switch, the starvation cap — and every change
-        // used to read as a step in the drift.
+        // timing after an AFR switch, the starvation cap — and measured at
+        // the wake-up, every change would read as a step in the drift.
         #[cfg(target_os = "android")]
         let drift_at = render_start + ((shown_ns - clock_monotonic_ns()).max(0) / 1_000_000) as u64;
         #[cfg(not(target_os = "android"))]
@@ -931,9 +931,10 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
             }
         }
 
-        // DIAG: per-frame pacing. interval_ms = wall ms between renders (~41 at
-        // 24fps; jitter here = judder), elapsed = master clock, pts_to_go = the
-        // scheduled lead. Reveals clock-jitter judder that doesn't trip LATE.
+        // Debug log, pacing every 60th frame: interval = wall ms between
+        // renders (~41 at 24 fps; jitter here is judder), elapsed = master
+        // clock, pts_to_go = the scheduled lead. Shows judder that never
+        // trips LATE.
         if frame_idx.is_multiple_of(60) {
             log::debug!(
                 "[vsync] f#{} pts={}ms elapsed={}ms interval={}ms dpts={}ms pts_to_go={}ms",
@@ -1346,7 +1347,7 @@ pub(super) async fn audio_sync_loop<A: AudioSink>(
 
 
 pub(super) async fn av_sync_handler<V: VideoSink, A: AudioSink>(
-    // DIAG: pipeline generation id (see video_sync_loop).
+    // Pipeline generation id, for the logs (see video_sync_loop).
     gen: u64,
     seek_offset: Duration,
     // Content origin (first segment's absolute presentation time): both sync

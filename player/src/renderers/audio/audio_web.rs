@@ -420,10 +420,10 @@ async fn pump(
     };
     port.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
     // The context can stop rendering mid-play (output device change, a
-    // Safari interruption, tab suspension). `output_running` used to stay
-    // true, so the audio clock stood still and the picture froze with it.
-    // Clear it (the clock falls back until the next worklet report flips it
-    // back) and try to resume unless the host paused.
+    // Safari interruption, tab suspension). With `output_running` left true
+    // the audio clock stands still and the picture freezes with it. Clear it
+    // (the clock falls back until the next worklet report flips it back)
+    // and try to resume unless the host paused.
     let onstatechange = {
         let output_running = Arc::clone(&output_running);
         let paused_flag = Arc::clone(&paused_flag);

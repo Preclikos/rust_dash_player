@@ -26,10 +26,10 @@
 //! That rasterization does NOT happen on the render thread. A dedicated
 //! worker (`raster_worker`) keeps the cue under the playhead — and the
 //! one after it — rasterized ahead of time; the render path only looks
-//! the finished bitmap up and draws it. Rasterizing inline used to cost a
+//! the finished bitmap up and draws it. Rasterizing inline would cost a
 //! multi-megabyte allocation, the glyph raster and a full texture upload
-//! at every cue change, all inside the frame, which dropped a frame each
-//! time a new subtitle line appeared. Because the next cue is prefetched
+//! at every cue change, all inside the frame: a dropped frame each time a
+//! new subtitle line appears. Because the next cue is prefetched
 //! as soon as the current one starts, steady-state playback never waits;
 //! only a seek can land on a cue that isn't rasterized yet, and that
 //! resolves within a frame or two.
@@ -136,8 +136,8 @@ impl CueParent {
         let ph = (th * sane(scale_y)).round();
         let left = ((tw - pw) / 2.0).floor();
         let top = ((th - ph) / 2.0).floor();
-        // Clamp the inset like the old path did so a bogus inset can't push
-        // the whole layout box off the top of the screen.
+        // Clamp the inset so a bogus one can't push the whole layout box off
+        // the top of the screen.
         let inset = (bottom_inset_px as f32).min(th * 0.45);
         let bottom = (top + ph).min(th - inset).max(top + 1.0);
         Self {
@@ -668,7 +668,7 @@ impl Inner {
         }
         // A file's cues come again whenever the text pipeline restarts
         // (every seek, for a sidecar): keep each cue once. A duplicated
-        // ASS event used to collide with itself and climb the screen.
+        // ASS event collides with itself and climbs the screen.
         let key = |c: &VttCue| -> (i64, i64, u64) {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();

@@ -119,9 +119,8 @@ pub fn parse_sidx(data: &mut &[u8]) -> Result<SidxBox, Box<dyn Error>> {
         });
     }
 
-    // Diagnostic: a version-1 box that previously mis-parsed produced 0
-    // entries (→ no media segments). Logging version + entry count makes that
-    // failure mode obvious in a single line.
+    // A box that parses to 0 entries leaves the title with no media
+    // segments; version + entry count make that obvious in one line.
     log::debug!(
         "[sidx] version={} timescale={} entries={} ept={} first_offset={}",
         version,
@@ -179,7 +178,7 @@ pub fn hevc_nalu_bodies(data: &[u8]) -> Result<Vec<&[u8]>, Box<dyn Error>> {
 ///
 /// The sample comes from the network. A length that runs past the end is an
 /// error; 1-3 trailing bytes too short to hold a length prefix (padding) are
-/// ignored. Both used to panic on the slice index and kill the decode task.
+/// ignored. Neither may panic: that would kill the decode task.
 ///
 /// The decoders use [`hevc_nalu_bodies`] (no copy); this stays as the tests'
 /// reference for the same split.

@@ -1,9 +1,9 @@
 //! ASS subtitles rendered in a Web Worker.
 //!
-//! The browser has no threads for the overlay's render worker, so ASS
-//! frames used to render on the page's one thread, in the draw path — the
-//! same thread that decodes and presents the video. Here the same renderer
-//! runs in a dedicated worker instead: a second instance of this module
+//! The browser has no threads for the overlay's render worker, and on the
+//! page's one thread ASS frames would render in the draw path, beside video
+//! decode and present. So the same renderer runs in a dedicated worker: a
+//! second instance of this module
 //! (loaded by the worker from the same `rustplayer.js`), driven through
 //! [`player::ass_render::AssOffload`]. The page sends the script's text,
 //! the fonts and one request per frame; the worker answers with the frame

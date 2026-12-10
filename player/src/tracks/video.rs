@@ -9,7 +9,6 @@ pub struct VideoAdaptation {
     pub max_width: u32,
     pub max_height: u32,
 
-    //pub par: String,
     pub subsegment_alignment: bool,
 
     /// Role values lifted from `<Role schemeIdUri="urn:mpeg:dash:role:2011"

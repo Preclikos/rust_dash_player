@@ -127,11 +127,8 @@ pub(super) async fn download_task(
         let mut backoff = Duration::from_millis(500);
         // Outer retry loop: keep trying the same segment until it
         // succeeds, the user stops playback, the seek target changes,
-        // or `segment_retry_total` elapses. Previously download_task
-        // broke out on the first error — so a brief network blip tore
-        // the whole pipeline down. Now a Wi-Fi blip rides through
-        // transparently, and only a genuine extended outage ends the
-        // pipeline.
+        // or `segment_retry_total` elapses: a Wi-Fi blip rides through
+        // and only a real, extended outage ends the pipeline.
         let retry_started = Instant::now();
         let mut should_break = false;
         let mut last_err: Option<Box<dyn Error + Send + Sync>> = None;
@@ -445,6 +442,10 @@ pub(super) fn decrypt_samples_parallel(
     })
 }
 
+/// A segment's decrypt or preparation taking longer than this gets a debug
+/// line saying where the time went.
+pub(super) const SLOW_PREPARE_LOG_MS: u128 = 30;
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(super) fn decrypt_segment_in_place(
     data_vec: &mut [u8],
@@ -549,9 +550,9 @@ pub(super) fn decrypt_segment_in_place(
             .decrypt_sample(&tc.kid, &entry.iv, &mut data_vec[*offset..end], &entry.subsamples)?;
     }
     let aes_ms = t_aes.elapsed().as_millis();
-    // DIAG (verbose only): separates "the cipher is slow" from "we call it badly" — bytes
-    // actually fed to AES, and how many spans they arrived in.
-    if aes_ms + ranges_ms > 30 {
+    // Debug log: the bytes actually fed to AES and how many spans they came
+    // in, so a slow cipher and a badly fed one can be told apart.
+    if aes_ms + ranges_ms > SLOW_PREPARE_LOG_MS {
         log::debug!(
             "[crypto] {} samples, senc+ranges {}ms, aes {}ms over {} spans / {} KiB encrypted \
              ({:.0} MiB/s)",

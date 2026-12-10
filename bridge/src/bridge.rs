@@ -1,10 +1,8 @@
 //! Platform-agnostic **bridge core**.
 //!
-//! The Android (`platform/android`) and iOS (`platform/ios`) shells used to each carry
-//! their own copy of the open_url → prepare → pick-tracks → play() dance plus
-//! event forwarding. This module hoists all of that platform-agnostic logic
-//! into one place so the two thin shells stay in lock-step and so the shape is
-//! a clean precursor to a generated Kotlin/Swift binding library.
+//! The open_url → prepare → pick-tracks → play() sequence and the event
+//! forwarding, shared by the Android (`platform/android`), iOS
+//! (`platform/ios`) and web shells, so they stay thin and in lock-step.
 //!
 //! A shell does three things:
 //!   1. construct a [`player::Player`] for its surface,
@@ -133,20 +131,20 @@ enum Cmd {
     ClearSubs,
 }
 
+/// Up-switch budget: a rung is taken when `bitrate × factor ≤ estimate`.
+/// 1.43 = 1 / 0.7 — hls.js `abrBandWidthUpFactor` and ExoPlayer
+/// `bandwidthFraction` both use 0.7 of the estimate. 1.25 takes 4K at a
+/// 16.8 Mbps estimate (rung 14 Mbps) and starves within a segment on the
+/// Streamer; the stay rule (`abr::ABR_STAY_FACTOR`) then keeps the rung as
+/// long as it still fits 95 % of the estimate.
+pub const ABR_SAFETY_FACTOR: f32 = 1.43;
+
 /// Pre-`play()` configuration for [`start`]. `Default` reproduces the
 /// self-contained test-shell behaviour (file-flag audio passthrough,
 /// auto-select the first subtitle, no resume), so `platform/android` / `platform/ios`
-/// pass `StartConfig::default()` and are unchanged. A product host overrides
-/// these to drive resume, a real sink-gated passthrough decision, and its own
-/// (post-play) subtitle selection.
-/// Up-switch budget: a rung is taken when `bitrate × factor ≤ estimate`.
-/// 1.43 = 1 / 0.7 — hls.js `abrBandWidthUpFactor` and ExoPlayer
-/// `bandwidthFraction` both use 0.7 of the estimate. The previous 1.25 took
-/// 4K at a 16.8 Mbps estimate (rung 14 Mbps) and starved within a segment
-/// on the Streamer; the stay rule (`abr::ABR_STAY_FACTOR`) then keeps the
-/// rung as long as it still fits 95 % of the estimate.
-pub const ABR_SAFETY_FACTOR: f32 = 1.43;
-
+/// pass `StartConfig::default()`. A product host overrides these to drive
+/// resume, a real sink-gated passthrough decision, and its own (post-play)
+/// subtitle selection.
 pub struct StartConfig {
     /// Absolute resume position, applied before the first `play()`. `None`
     /// starts at 0 (unless [`start_fraction`](Self::start_fraction) is set).
@@ -491,15 +489,10 @@ async fn orchestrate(
         config.preferred_subtitle_language.as_deref(),
     );
 
-    // Arm ABR. `AbrStrategy` defaults to `Manual`, and until now the only
-    // thing that ever armed it was an explicit `Cmd::VideoAuto` from the
-    // host -- so a stream that nobody touched stayed pinned to the default
-    // pick for its whole runtime. That default is "highest rung at or below
-    // 720p", chosen precisely so ABR could climb from there; it never did,
-    // and a 2160p rung the connection could easily carry was simply never
-    // used. Every host renders this state as "Auto", so the engine had
-    // better actually be in it. A user picking a fixed quality flips the
-    // strategy back to Manual through `change_video_track`.
+    // Arm ABR: `AbrStrategy` defaults to `Manual`, and every host shows the
+    // starting state as "Auto". The default pick (highest rung at or below
+    // 720p) is where ABR climbs from. A user picking a fixed quality flips
+    // the strategy back to Manual through `change_video_track`.
     player.set_abr_strategy(AbrStrategy::BandwidthEwma { safety_factor: ABR_SAFETY_FACTOR });
 
     // Initial playback. play() resolves on EndOfStream / stop / exhausted

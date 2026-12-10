@@ -417,7 +417,7 @@ const HDR_DETECT_BUFFER_SIZE: u64 = (64 + 64 + 4 + 2) * 4;
 /// the one the shader inverts.
 /// Browser: the texture a `VideoFrame` is copied into, with the view and bind
 /// group that sample it. Built together when the frame size changes and
-/// reused for every frame after (the bind group used to be created per frame).
+/// reused for every frame after, so no bind group is created per frame.
 #[cfg(target_arch = "wasm32")]
 struct WebFrameTarget {
     width: u32,
@@ -840,7 +840,6 @@ impl VideoRenderer {
         };
         log::debug!("surface formats: {:?}", cap.formats);
 
-        //let surface_format = cap.formats[4]; //.last().unwrap();
 
         let sampler = video_sampler(&device);
 

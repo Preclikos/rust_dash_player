@@ -455,8 +455,8 @@ fn on_audio_output_inner(shared: &AudioShared, data: web_sys::AudioData) {
         // converting to it, whatever the decoder's native layout.
         let opts = web_sys::AudioDataCopyToOptions::new(c as u32);
         opts.set_format(web_sys::AudioSampleFormat::F32Planar);
-        // copyTo writes straight into the Vec through a view of wasm memory
-        // (it used to fill a JS array that was then copied again).
+        // copyTo writes straight into the Vec through a view of wasm memory,
+        // with no JS array in between to copy again.
         let mut v = vec![0f32; frames];
         // SAFETY: `v` is allocated above and nothing allocates in wasm memory
         // until copyTo returns and the view is dropped.

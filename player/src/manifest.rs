@@ -43,7 +43,7 @@ impl Manifest {
 ///
 /// Building the player means building its renderers (GPU device, shaders,
 /// audio output) — ~120 ms on a Galaxy S21, more on TV SoCs and in the
-/// browser — and the manifest GET used to wait for all of it. A shell that
+/// browser — and a manifest GET issued by the player waits for all of it. A shell that
 /// knows the URL starts this first, builds the player, then hands it over
 /// with [`Player::adopt_manifest_prefetch`](crate::Player::adopt_manifest_prefetch):
 /// the download overlaps the renderer set-up. Must be started inside the

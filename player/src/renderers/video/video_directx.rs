@@ -181,17 +181,6 @@ impl DirectX11SharedTexture {
 
     // Mirror of synchronized_copy_from; consumed by the DX12 interop branch
     // that wgpu currently doesn't take for FFmpeg-imported D3D11 textures.
-    #[allow(dead_code)]
-    pub fn synchronized_copy_to(
-        &self,
-        context: &ID3D11DeviceContext,
-        tex: &ID3D11Texture2D,
-        width: u32,
-        height: u32,
-        region: Option<u32>,
-    ) -> windows::core::Result<()> {
-        self.synchronized_copy(context, tex, false, width, height, region)
-    }
 
     fn synchronized_copy(
         &self,
@@ -262,19 +251,6 @@ pub fn get_shared_texture_d3d11(
     height: u32,
 ) -> Result<(HANDLE, DirectX11SharedTexture), Box<dyn std::error::Error>> {
     unsafe {
-        // Try to open or create shared handle if possible
-        /*if let Ok(dxgi_resource) = texture.cast::<IDXGIResource1>() {
-            if let Ok(handle) = dxgi_resource.CreateSharedHandle(
-                None,
-                DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
-                None,
-            ) {
-                if !handle.is_invalid() {
-                    return Ok((handle, None));
-                }
-            }
-        }*/
-
         // No shared handle and not possible to create one.
         // We need to create a new texture and use texture copy from our original one.
         let mut desc = D3D11_TEXTURE2D_DESC::default();
@@ -439,40 +415,6 @@ pub fn log_dx12_device_removed_reason(device: &wgpu::Device) {
                 log::error!("[dx12] device-removed reason: 0x{:08x} ({})", code, drr_name(code));
             }
         }
-    }
-}
-
-#[allow(dead_code)]
-fn get_dx11_shared_texture_pitch(
-    context: &ID3D11DeviceContext,
-    texture: &ID3D11Texture2D,
-) -> Result<u32, &'static str> {
-    unsafe {
-        let mut mapped_resource: D3D11_MAPPED_SUBRESOURCE = std::mem::zeroed();
-
-        let resource: ID3D11Resource = texture
-            .cast()
-            .map_err(|_| "Failed to cast to ID3D11Resource")?;
-
-        // Map the shared texture
-        let hr = context.Map(
-            &resource,
-            0,              // Mip level 0
-            D3D11_MAP_READ, // Read access
-            0,
-            Some(&mut mapped_resource),
-        );
-
-        if hr.is_err() {
-            return Err("Failed to map shared texture.");
-        }
-
-        let row_pitch = mapped_resource.RowPitch;
-
-        // Unmap the resource
-        context.Unmap(&resource, 0);
-
-        Ok(row_pitch)
     }
 }
 
@@ -753,12 +695,12 @@ pub fn import_d3d11_texture_vulkan_pooled(
 /// Intermediate shared textures for the D3D11 -> D3D12 import, reused frame
 /// after frame.
 ///
-/// Each frame used to create a new shared texture (visible size, NT handle +
-/// keyed mutex), a D3D11 fence, an event, then OpenSharedHandle on the D3D12
-/// side: 12-24 MB allocated and freed per 4K frame plus four kernel objects.
-/// Measured on an Intel UHD at 720p: 2.15 ms per frame in the import. The
-/// pool creates a few slots once per (devices, format, size) and only copies
-/// into the next one; the D3D12 queue waits for the copy's fence on the GPU.
+/// A new shared texture per frame (visible size, NT handle + keyed mutex), a
+/// D3D11 fence, an event, then OpenSharedHandle on the D3D12 side would
+/// allocate and free 12-24 MB per 4K frame plus four kernel objects (2.15 ms
+/// per frame in the import on an Intel UHD at 720p). The pool creates a few
+/// slots once per (devices, format, size) and only copies into the next one;
+/// the D3D12 queue waits for the copy's fence on the GPU.
 ///
 /// Reuse is safe because a slot comes round again only after `SLOTS` frames:
 /// the renderer keeps at most two frames in flight
@@ -916,122 +858,6 @@ pub fn create_texture_from_dx12_resource(
     }
 }
 
-/*pub fn create_native_shared_texture_dx12(device: &wgpu::Device, desc: &wgpu::TextureDescriptor) -> Result<(::d3d12::Resource, usize, usize), String> {
-    unsafe {
-        device.as_hal::<Dx12, _, _>(|hdevice| {
-            hdevice.map(|hdevice| {
-                let raw_device = hdevice.raw_device();
-
-                let mut resource = None::<Direct3D12::ID3D12Resource>;
-
-                { // Texture
-                    let raw_desc = Direct3D12::D3D12_RESOURCE_DESC {
-                        Dimension: Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                        Alignment: 0,
-                        Width: desc.size.width as u64,
-                        Height: desc.size.height,
-                        DepthOrArraySize: 1,
-                        MipLevels: 1,
-                        Format: format_wgpu_to_dxgi(desc.format).0,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: desc.sample_count,
-                            Quality: 0,
-                        },
-                        Layout: Direct3D12::D3D12_TEXTURE_LAYOUT_UNKNOWN,
-                        Flags: Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                    };
-                    let heap_properties = Direct3D12::D3D12_HEAP_PROPERTIES {
-                        Type: Direct3D12::D3D12_HEAP_TYPE_CUSTOM,
-                        CPUPageProperty: Direct3D12::D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
-                        MemoryPoolPreference: Direct3D12::D3D12_MEMORY_POOL_L0,
-                        CreationNodeMask: 0,
-                        VisibleNodeMask: 0,
-                    };
-
-                    raw_device.CreateCommittedResource(
-                        &heap_properties,
-                        Direct3D12::D3D12_HEAP_FLAG_SHARED,
-                        &raw_desc,
-                        Direct3D12::D3D12_RESOURCE_STATE_COMMON,
-                        None, // clear value
-                        &mut resource,
-                    ).map_err(|e| format!("{e:?}"))?;
-                }
-
-                let resource = resource.unwrap();
-
-                let actual_desc = resource.GetDesc();
-                let ai = raw_device.GetResourceAllocationInfo(0, &[actual_desc]);
-                let actual_size = ai.SizeInBytes as usize;
-
-                match raw_device.CreateSharedHandle(&resource, None, GENERIC_ALL.0, windows::core::PCWSTR::null()) {
-                    Ok(handle) => Ok::<(Direct3D12::ID3D12Resource, HANDLE, usize), String>((resource, handle, actual_size)),
-                    Err(e) => Err(e.to_string())
-                }
-            })
-        }).unwrap() // TODO: unwrap
-    }
-}*/
-
-#[allow(dead_code)]
-pub fn create_native_shared_buffer_dx12(
-    device: &wgpu::Device,
-    size: usize,
-) -> Result<(Direct3D12::ID3D12Resource, HANDLE, usize), String> {
-    unsafe {
-        let hdevice = device
-            .as_hal::<Dx12>()
-            .ok_or_else(|| "wgpu backend is not DX12".to_string())?;
-        let raw_device = hdevice.raw_device();
-
-        let mut resource = None::<Direct3D12::ID3D12Resource>;
-
-        let raw_desc = Direct3D12::D3D12_RESOURCE_DESC {
-            Dimension: Direct3D12::D3D12_RESOURCE_DIMENSION_BUFFER,
-            Alignment: 0,
-            Width: size as u64,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: Direct3D12::D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        };
-        let heap_properties = Direct3D12::D3D12_HEAP_PROPERTIES {
-            Type: Direct3D12::D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: Direct3D12::D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
-            MemoryPoolPreference: Direct3D12::D3D12_MEMORY_POOL_L0,
-            CreationNodeMask: 0,
-            VisibleNodeMask: 0,
-        };
-
-        raw_device
-            .CreateCommittedResource(
-                &heap_properties,
-                Direct3D12::D3D12_HEAP_FLAG_SHARED,
-                &raw_desc,
-                Direct3D12::D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut resource,
-            )
-            .map_err(|e| format!("{e:?}"))?;
-
-        let resource = resource.ok_or("CreateCommittedResource returned no resource")?;
-        let actual_desc = resource.GetDesc();
-        let ai = raw_device.GetResourceAllocationInfo(0, &[actual_desc]);
-        let actual_size = ai.SizeInBytes as usize;
-
-        let handle = raw_device
-            .CreateSharedHandle(&resource, None, GENERIC_ALL.0, windows::core::PCWSTR::null())
-            .map_err(|e| e.to_string())?;
-        Ok((resource, handle, actual_size))
-    }
-}
-
 pub fn format_dxgi_to_wgpu(format: DXGI_FORMAT) -> TextureFormat {
     match format {
         DXGI_FORMAT_NV12 => TextureFormat::NV12,
@@ -1096,73 +922,6 @@ pub fn format_dxgi_to_wgpu(format: DXGI_FORMAT) -> TextureFormat {
         DXGI_FORMAT_BC6H_SF16 => TextureFormat::Bc6hRgbFloat,
         DXGI_FORMAT_BC7_UNORM => TextureFormat::Bc7RgbaUnorm,
         DXGI_FORMAT_BC7_UNORM_SRGB => TextureFormat::Bc7RgbaUnormSrgb,
-        _ => panic!("Unsupported texture format: {:?}", format),
-    }
-}
-
-#[allow(dead_code)]
-pub fn format_wgpu_to_dxgi(format: TextureFormat) -> DXGI_FORMAT {
-    match format {
-        TextureFormat::NV12 => DXGI_FORMAT_NV12,
-        TextureFormat::P010 => DXGI_FORMAT_P010,
-        TextureFormat::R8Unorm => DXGI_FORMAT_R8_UNORM,
-        TextureFormat::R8Snorm => DXGI_FORMAT_R8_SNORM,
-        TextureFormat::R8Uint => DXGI_FORMAT_R8_UINT,
-        TextureFormat::R8Sint => DXGI_FORMAT_R8_SINT,
-        TextureFormat::R16Uint => DXGI_FORMAT_R16_UINT,
-        TextureFormat::R16Sint => DXGI_FORMAT_R16_SINT,
-        TextureFormat::R16Unorm => DXGI_FORMAT_R16_UNORM,
-        TextureFormat::R16Snorm => DXGI_FORMAT_R16_SNORM,
-        TextureFormat::R16Float => DXGI_FORMAT_R16_FLOAT,
-        TextureFormat::Rg8Unorm => DXGI_FORMAT_R8G8_UNORM,
-        TextureFormat::Rg8Snorm => DXGI_FORMAT_R8G8_SNORM,
-        TextureFormat::Rg8Uint => DXGI_FORMAT_R8G8_UINT,
-        TextureFormat::Rg8Sint => DXGI_FORMAT_R8G8_SINT,
-        TextureFormat::Rg16Unorm => DXGI_FORMAT_R16G16_UNORM,
-        TextureFormat::Rg16Snorm => DXGI_FORMAT_R16G16_SNORM,
-        TextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
-        TextureFormat::R32Sint => DXGI_FORMAT_R32_SINT,
-        TextureFormat::R32Float => DXGI_FORMAT_R32_FLOAT,
-        TextureFormat::Rg16Uint => DXGI_FORMAT_R16G16_UINT,
-        TextureFormat::Rg16Sint => DXGI_FORMAT_R16G16_SINT,
-        TextureFormat::Rg16Float => DXGI_FORMAT_R16G16_FLOAT,
-        TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
-        TextureFormat::Rgba8UnormSrgb => DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-        TextureFormat::Bgra8UnormSrgb => DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
-        TextureFormat::Rgba8Snorm => DXGI_FORMAT_R8G8B8A8_SNORM,
-        TextureFormat::Bgra8Unorm => DXGI_FORMAT_B8G8R8A8_UNORM,
-        TextureFormat::Rgba8Uint => DXGI_FORMAT_R8G8B8A8_UINT,
-        TextureFormat::Rgba8Sint => DXGI_FORMAT_R8G8B8A8_SINT,
-        TextureFormat::Rgb10a2Unorm => DXGI_FORMAT_R10G10B10A2_UNORM,
-        TextureFormat::Rg11b10Ufloat => DXGI_FORMAT_R11G11B10_FLOAT,
-        TextureFormat::Rg32Uint => DXGI_FORMAT_R32G32_UINT,
-        TextureFormat::Rg32Sint => DXGI_FORMAT_R32G32_SINT,
-        TextureFormat::Rg32Float => DXGI_FORMAT_R32G32_FLOAT,
-        TextureFormat::Rgba16Uint => DXGI_FORMAT_R16G16B16A16_UINT,
-        TextureFormat::Rgba16Sint => DXGI_FORMAT_R16G16B16A16_SINT,
-        TextureFormat::Rgba16Unorm => DXGI_FORMAT_R16G16B16A16_UNORM,
-        TextureFormat::Rgba16Snorm => DXGI_FORMAT_R16G16B16A16_SNORM,
-        TextureFormat::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
-        TextureFormat::Rgba32Uint => DXGI_FORMAT_R32G32B32A32_UINT,
-        TextureFormat::Rgba32Sint => DXGI_FORMAT_R32G32B32A32_SINT,
-        TextureFormat::Rgba32Float => DXGI_FORMAT_R32G32B32A32_FLOAT,
-        TextureFormat::Depth32Float => DXGI_FORMAT_D32_FLOAT,
-        TextureFormat::Depth32FloatStencil8 => DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-        TextureFormat::Rgb9e5Ufloat => DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
-        TextureFormat::Bc1RgbaUnorm => DXGI_FORMAT_BC1_UNORM,
-        TextureFormat::Bc1RgbaUnormSrgb => DXGI_FORMAT_BC1_UNORM_SRGB,
-        TextureFormat::Bc2RgbaUnorm => DXGI_FORMAT_BC2_UNORM,
-        TextureFormat::Bc2RgbaUnormSrgb => DXGI_FORMAT_BC2_UNORM_SRGB,
-        TextureFormat::Bc3RgbaUnorm => DXGI_FORMAT_BC3_UNORM,
-        TextureFormat::Bc3RgbaUnormSrgb => DXGI_FORMAT_BC3_UNORM_SRGB,
-        TextureFormat::Bc4RUnorm => DXGI_FORMAT_BC4_UNORM,
-        TextureFormat::Bc4RSnorm => DXGI_FORMAT_BC4_SNORM,
-        TextureFormat::Bc5RgUnorm => DXGI_FORMAT_BC5_UNORM,
-        TextureFormat::Bc5RgSnorm => DXGI_FORMAT_BC5_SNORM,
-        TextureFormat::Bc6hRgbUfloat => DXGI_FORMAT_BC6H_UF16,
-        TextureFormat::Bc6hRgbFloat => DXGI_FORMAT_BC6H_SF16,
-        TextureFormat::Bc7RgbaUnorm => DXGI_FORMAT_BC7_UNORM,
-        TextureFormat::Bc7RgbaUnormSrgb => DXGI_FORMAT_BC7_UNORM_SRGB,
         _ => panic!("Unsupported texture format: {:?}", format),
     }
 }

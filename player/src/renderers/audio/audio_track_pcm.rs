@@ -288,7 +288,7 @@ pub struct AudioTrackPcmSink {
     spatializer: Option<Global<JObject<'static>>>,
     /// Last routed output seen by the writer heartbeat (logs route changes).
     last_route: Mutex<String>,
-    /// DIAG: last (ns, presented, head, latency) read, for `note_position_jump`.
+    /// Last (ns, presented, head, latency) read, for `note_position_jump`.
     last_presented: Mutex<Option<(i64, i64, i64, i64)>>,
     /// Bumped whenever the clock's mapping to real time legitimately steps
     /// (new output latency, track recreated): consumers that measure the
@@ -1303,7 +1303,7 @@ impl AudioTrackPcmSink {
         self.clock_epoch.load(Ordering::Acquire)
     }
 
-    /// DIAG: log when the presented position moves by more than the real time
+    /// Log when the presented position moves by more than the real time
     /// that passed (a framework `restoreTrack` on an output route change
     /// re-bases the track position) — the size of the jump vs what was
     /// written / queued is what a lip-sync correction has to account for.
@@ -1489,9 +1489,9 @@ impl AudioTrackPcmSink {
         }
         // Until the track is primed don't touch it — the lazy start in
         // write_floats() applies the remembered state once enough PCM is
-        // buffered. (Unparking here used to start the track with a near-empty
-        // buffer: it underran instantly and AudioFlinger dropped it from the
-        // mix for good.)
+        // buffered. Unparking here would start the track with a near-empty
+        // buffer: it underruns at once and AudioFlinger drops it from the
+        // mix for good.
         if !primed {
             return;
         }
@@ -1589,8 +1589,9 @@ pub(super) fn start_output(
                         // moves on to the new pipeline's content.
                         if host_paused.load(Ordering::Relaxed) {
                             // Also ends when the renderer is dropped during the
-                            // pause: the thread used to sleep here until a flush
-                            // that never came, holding the sink and its track.
+                            // pause, or the thread would sleep here until a
+                            // flush that never comes, holding the sink and its
+                            // track.
                             while host_paused.load(Ordering::Relaxed)
                                 && flush_state.current_gen() == gen
                                 && !cursor.sender_gone()

@@ -493,7 +493,8 @@ fn main() {
             .clone();
         player.set_video_track(&va, &start);
         if abr {
-            player.set_abr_strategy(AbrStrategy::BandwidthEwma { safety_factor: 1.25 });
+            // bridge::ABR_SAFETY_FACTOR (this workspace does not depend on the bridge).
+            player.set_abr_strategy(AbrStrategy::BandwidthEwma { safety_factor: 1.43 });
         }
         let aa = tracks.audio.first().expect("no audio adaptation").clone();
         let ar = aa.representations.first().expect("no audio reps").clone();

@@ -15,9 +15,9 @@ use super::*;
 /// OLD representation's decoder is still running* — the OLD HW decoder slot is
 /// untouched, so there's no second-instance allocation conflict, and av_sync
 /// keeps getting OLD frames the whole time. Only once NEW is buffered locally
-/// does OLD tear down and NEW's decode start, so the gap that used to trip the
-/// 300 ms starvation pause (the visible buffering freeze) collapses to a fast
-/// local configure + first-GOP decode.
+/// does OLD tear down and NEW's decode start, so the gap between them is a
+/// fast local configure + first-GOP decode, well short of the 300 ms
+/// starvation pause (a visible buffering freeze).
 pub(super) struct VideoPrefetch {
     pub(super) width: u32,
     pub(super) height: u32,
@@ -272,8 +272,8 @@ pub(super) async fn video_prefetch(
 /// drops every frame at/below `skip_below_pts_us` — the absolute PTS OLD last
 /// rendered — so NEW's first *emitted* frame is the next one forward. That
 /// avoids both a backward rewind AND a future-PTS frame that av_sync would
-/// sit and wait for (the multi-second freeze seen on a 1080→4K upswitch, where
-/// NEW used to start a whole segment ahead). `started` is for the timing log.
+/// sit and wait for (a multi-second freeze on a 1080→4K upswitch when NEW
+/// starts a whole segment ahead). `started` is for the timing log.
 /// Switch the video plane's display refresh rate to match the content fps
 /// (adaptive frame rate). Prefers `ANativeWindow_setFrameRateWithChangeStrategy`
 /// (API 31) with the ALWAYS strategy so the panel *actually* changes mode

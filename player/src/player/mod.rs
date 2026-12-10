@@ -1777,10 +1777,9 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             self.seek_internal(self.position());
         }
         // Adaptive frame rate is a per-Surface hint: a new window starts
-        // without it. It used to be set only at pipeline build, so after
-        // Home -> back (codec moved, no rebuild) the display stayed on the
-        // system rate and the refresh-rate match was lost for the rest of
-        // the title.
+        // without it. Set only at pipeline build, Home -> back (codec moved,
+        // no rebuild) would leave the display on the system rate for the
+        // rest of the title.
         #[cfg(target_os = "android")]
         if self.adaptive_frame_rate.load(Ordering::Relaxed) {
             let fps = self.video_adaptation.lock().unwrap().as_ref().and_then(|a| a.fps());
@@ -2365,9 +2364,9 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             self.abr_switch_at.lock().unwrap().map(|at| at.elapsed())
         };
 
-        // A reference to the shared adaptation. It used to be deep-copied (every
-        // representation with its full segment list: thousands of segments and
-        // strings on a film) on every tick.
+        // A reference to the shared adaptation, not a deep copy: every
+        // representation carries its full segment list (thousands of
+        // segments and strings on a film), and this runs every tick.
         let adaptation = match self.video_adaptation.lock().unwrap().clone() {
             Some(a) => a,
             None => return,
@@ -2692,7 +2691,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             },
             buffer_cfg.network_outage_secs
         );
-        // Oneshot used to kill the abr_tick task when this play() invocation
+        // Oneshot that ends the abr_tick task when this play() invocation
         // ends FOR REAL (outer loop break — either no track selected or a
         // genuine stop()). Critically NOT tied to `stop_flag`: that gets
         // flipped by every `seek()` / `change_video_track()` to tear the
@@ -2945,9 +2944,9 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                     mpsc::channel::<DecodedVideoFrame>(frame_cap);
                 let (sample_sender, sample_receiver) = mpsc::channel::<DecodedAudioFrame>(256);
 
-                // DIAG: one generation id per play-loop (re)build, shared by this
-                // iteration's video_supervisor + av_sync_handler so logcat shows
-                // if a superseded generation keeps running (orphaned pipeline).
+                // One generation id per play-loop (re)build, shared by this
+                // iteration's video_supervisor and sync loops: the logs then
+                // show a superseded generation that keeps running.
                 static PIPELINE_GEN: AtomicU64 = AtomicU64::new(0);
                 let gen = PIPELINE_GEN.fetch_add(1, Ordering::Relaxed);
                 let video = crate::rt::spawn(video_supervisor(
@@ -3371,17 +3370,12 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
     /// be driven through another `open_url` / `play()` cycle afterwards
     /// without rebuilding the audio device.
     ///
-    /// Previously this also called `audio_renderer.stop()`, which sent
-    /// the AudioRenderer's `Stop` command and tore down the underlying
-    /// cpal output stream. That made the renderer single-use: any
-    /// subsequent `play()` would push samples into a closed channel,
-    /// the cpal callback was no longer firing, and audio stayed silent
-    /// forever. Consumers that drive multiple movies through a single
-    /// Player (a desktop host picks a movie, leaves the player
-    /// screen via stop(), then picks another) hit this on movie #2.
-    /// The cpal stream now stays alive across `stop()` and is only
-    /// torn down when the AudioRenderer itself is dropped — i.e. when
-    /// the last Player handle is dropped.
+    /// The audio output (the cpal stream) stays alive across `stop()` and
+    /// is torn down only when the AudioRenderer is dropped, with the last
+    /// Player handle. Stopping it here would make the renderer single-use:
+    /// a host that plays several titles through one Player (pick a movie,
+    /// leave via stop(), pick another) would get silence from the second
+    /// one on.
     ///
     /// To wait until the pipeline is actually gone, `await` the `JoinHandle`
     /// that `play()` returned: clearing `seek_target` here makes the

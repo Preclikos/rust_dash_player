@@ -102,7 +102,7 @@ pub(crate) struct SoftSwitch {
 ///
 /// Audio keeps playing throughout — only the video pipeline is touched.
 pub(super) async fn video_supervisor(
-    // DIAG: pipeline generation id (see video_sync_loop).
+    // Pipeline generation id, for the logs (see video_sync_loop).
     gen: u64,
     initial_repr: VideoRepresentation,
     initial_start_index: usize,
@@ -619,11 +619,11 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
                 if stop_flag.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                // A failure here used to return Ok, which closed the channel
-                // and av_sync reported EndOfStream: the viewer saw the film
-                // "end" mid-way with no error. Surface it like exhausted
-                // retries instead: park the position and report the error,
-                // so the host can resume where playback stopped.
+                // Returning Ok here would close the channel and av_sync
+                // would report EndOfStream: the film "ends" mid-way with no
+                // error. Surface it like exhausted retries instead: park the
+                // position and report the error, so the host can resume
+                // where playback stopped.
                 let pos_now = position_ms.load(Ordering::Relaxed);
                 log::error!(
                     "[video] supervisor: pipeline failed during an ABR prefetch at {}ms: {}",
@@ -1143,8 +1143,8 @@ const PREPARE_READY_BUDGET: Duration = Duration::from_millis(5_000);
 
 /// The failures of one retry streak, for the error the host finally gets.
 ///
-/// The supervisor used to report only the last failure. With retries that is
-/// usually the least telling one: the first failure (a codec that would not
+/// Not just the last failure: with retries that is usually the least
+/// telling one. The first failure (a codec that would not
 /// configure because another one still held the hardware, a decode error at
 /// a given frame) is the cause, and the next ones are the rebuilt pipeline
 /// tripping over the same thing.

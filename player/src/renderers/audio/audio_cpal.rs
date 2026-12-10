@@ -591,12 +591,12 @@ pub(super) fn start_thread(
             }
         }
         // Stop, or the AudioRenderer was dropped (sender closed): end the
-        // stream either way. Only an explicit Stop used to, so every dropped
-        // player left its output thread, cpal stream and OS audio unit
-        // (AURemoteIO on iOS) running, with its queued PCM, for good.
-        // notify_one keeps the permit: a stop arriving while the output
-        // thread is still inside build_output_stream (up to 20 s) used to be
-        // lost, leaking the thread + stream.
+        // stream either way, not just an explicit Stop: otherwise every
+        // dropped player leaves its output thread, cpal stream and OS audio
+        // unit (AURemoteIO on iOS) running, with its queued PCM, for good.
+        // notify_one keeps the permit, so a stop arriving while the output
+        // thread is still inside build_output_stream (up to 20 s) is not
+        // lost.
         stop.notify_one();
     });
 

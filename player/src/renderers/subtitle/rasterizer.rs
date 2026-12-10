@@ -211,7 +211,7 @@ fn wrap_line(fonts: &FontSet, line: &str, px_size: f32, max_w: i32, out: &mut Ve
 
 /// The wrap itself, over glyph advances from `advance`. A word wider than
 /// `max_w` on its own (CJK text has no spaces, and URLs) is broken between
-/// characters; it used to become one line running off both sides.
+/// characters rather than left as one line running off both sides.
 fn wrap_words(line: &str, max_w: f32, advance: &dyn Fn(char) -> f32, out: &mut Vec<String>) {
     let space_w = advance(' ');
     let mut current = String::new();

@@ -195,8 +195,8 @@ pub struct SharedDirectCodec {
     /// Output buffers released while the output surface was being switched
     /// (index, present time; `None` = drop), and whether a switch is running.
     /// `setOutputSurface` holds `call_lock` for milliseconds (up to ~9 ms on
-    /// the Streamer at Home); the render thread used to block on it for each
-    /// frame it released meanwhile. It now hands the release over and the
+    /// the Streamer at Home). Rather than block on it for each frame it
+    /// releases meanwhile, the render thread hands the release over and the
     /// switching thread performs it right after the switch. Both sides go
     /// through this mutex, so a release can never be left behind.
     deferred: std::sync::Mutex<(bool, Vec<(usize, Option<i64>)>)>,

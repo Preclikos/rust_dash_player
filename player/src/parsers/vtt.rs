@@ -387,8 +387,8 @@ fn parse_timestamp(s: &str) -> Option<i64> {
         [m, s] => (0, m.parse::<i64>().ok()?, s.parse::<i64>().ok()?),
         _ => return None,
     };
-    // The fraction is decimal: ".5" is 500 ms (it used to parse as 5 ms),
-    // ".25" 250 ms; digits past milliseconds are dropped.
+    // The fraction is decimal: ".5" is 500 ms, not 5 ms, ".25" 250 ms;
+    // digits past milliseconds are dropped.
     if !ms_part.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }

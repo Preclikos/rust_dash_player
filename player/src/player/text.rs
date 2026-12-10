@@ -305,10 +305,10 @@ pub(super) async fn text_play<V: VideoSink>(
     let _ = init.download(&http, RequestKind::InitSegment).await;
 
     // Segments are fetched in a window around the playhead: the one under it
-    // first, then up to CMAF_LOOKAHEAD ahead. The whole title used to be
-    // fetched back to back from the first segment at start (thousands of
-    // requests on a film, competing with the video download). A seek, either
-    // way, just moves the window; what was fetched stays queued.
+    // first, then up to CMAF_LOOKAHEAD ahead, not the whole title from the
+    // first segment (thousands of requests on a film, competing with the
+    // video download). A seek, either way, just moves the window; what was
+    // fetched stays queued.
     let segments = &text_representation.segments;
     let origin = segments.first().map(|s| s.start_time()).unwrap_or_default();
     let mut fetched = vec![false; segments.len()];

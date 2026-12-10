@@ -441,9 +441,9 @@ pub fn parse_sei_hdr_metadata(nalu: &[u8]) -> SeiHdrMetadata {
             SEI_MASTERING_DISPLAY => {
                 // SMPTE 2086: 3×(primary x,y u16)=12B + white point (x,y u16)=4B
                 // = 16 bytes, THEN max_display_mastering_luminance u32 (0.0001
-                // nits) at 16..20, then min u32 at 20..24. (The old code read
-                // 20..24 = the MIN — that surfaced as a bogus 0.005-nit "peak"
-                // flip-flopping against MaxCLL on real streams.)
+                // nits) at 16..20, then min u32 at 20..24. Reading 20..24
+                // takes the MIN: a bogus 0.005-nit "peak" that flip-flops
+                // against MaxCLL on real streams.
                 if body.len() >= 20 {
                     let max = u32::from_be_bytes([body[16], body[17], body[18], body[19]]);
                     out.static_info.mastering_peak_nits = Some(max as f32 * 0.0001);

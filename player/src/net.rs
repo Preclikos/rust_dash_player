@@ -15,7 +15,6 @@
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
-use crate::rt::Instant;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -506,10 +505,6 @@ fn scale_delay(current: Duration, multiplier: f32, cap: Duration) -> Duration {
     let next = (current.as_secs_f32() * multiplier).clamp(0.0, cap.as_secs_f32());
     Duration::from_secs_f32(next)
 }
-
-// Suppress unused-import warnings on platforms where Instant isn't needed.
-#[allow(dead_code)]
-fn _instant_marker(_: Instant) {}
 
 #[cfg(test)]
 mod range_tests {

@@ -745,9 +745,9 @@ mod tests {
     #[test]
     fn paused_cursor_frees_the_queue_of_flushed_chunks() {
         // The desktop seek regression: flush + pause with a FULL bounded
-        // queue. The paused callback used to consume nothing, so the new
-        // pipeline blocked on the full queue before it could queue its
-        // pre-roll and the output never unpaused again.
+        // queue. A paused callback that consumes nothing leaves the new
+        // pipeline blocked on the full queue before it can queue its
+        // pre-roll, and the output never unpauses again.
         let st = Arc::new(FlushState::new());
         let consumed = Arc::new(AtomicU64::new(0));
         let (tx, rx) = tokio::sync::mpsc::channel(3);

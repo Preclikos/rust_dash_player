@@ -279,8 +279,8 @@ pub(crate) fn apply_default_tracks(
     preferred_subtitle_language: Option<&str>,
 ) {
     // Video: representation picked by `video_pref()` (default: first
-    // adaptation, index 5 = 720p HEVC in the preclikos.cz fixture,
-    // matching what both shells used to hardcode). The hdr/dv preferences
+    // adaptation, index 5 = 720p HEVC in the preclikos.cz fixture). The
+    // hdr/dv preferences
     // scan EVERY video adaptation set — DV reps commonly live in their
     // own set, not the first one.
     if tracks.video.is_empty() {
