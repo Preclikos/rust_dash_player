@@ -115,6 +115,68 @@ pub(super) fn report_starvation(
 
 
 
+// ---------------------------------------------------------------------------
+// Pacing constants of `video_sync_loop`
+// ---------------------------------------------------------------------------
+
+/// Start rendering this many ms before the target PTS so the GPU has time
+/// to finish before the VSync deadline. The compositor (via
+/// eglPresentationTimeANDROID) then holds the frame until the exact VSync.
+const RENDER_BUDGET_MS: u64 = 20;
+
+/// Desktop: how much earlier than RENDER_BUDGET_MS the raw-clock sleep
+/// wakes, leaving the rest to the smoothed wait (> the raw clock's p99
+/// per-frame wobble, ~9 ms measured on Windows).
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+const DESKTOP_WAKE_EARLY_MS: u64 = 15;
+
+/// Direct mode: how far ahead of its display time a frame is released to
+/// the Surface comes from `stats.present_lead` (display deadline + one
+/// vsync, capped while the decoder starves). A codec refusing input this
+/// long while no decoded frame waits here = every output buffer is out.
+#[cfg(target_os = "android")]
+const DECODER_STARVED_MS: u64 = 20;
+
+/// Frames behind the last presented one are dropped up to this far back
+/// (see the BACKWARD check); a retry from the current position lands at
+/// most a segment back.
+const BACKWARD_DROP_MAX_MS: u64 = 10_000;
+
+/// No baseline before this: a starting (or freshly re-routed) output's
+/// position settles for about a second — timestamps converge on the real
+/// latency, so the position briefly runs faster than real time while the
+/// picture, paced on it, stays in sync. Measured from there that settling
+/// read as a permanent ~-150..-220 ms "drift" on Android.
+const DRIFT_SETTLE: Duration = Duration::from_secs(2);
+
+/// Frames presented more than this far after their clock time — visible as
+/// a per-frame lip-sync error even though nothing was dropped (the LATE
+/// drain only kicks in past 80 ms). Conformance gauge.
+const LATE_FRAME_MS: u64 = 45;
+
+/// Max deviation of the smoothed present time from the raw `now + (pts −
+/// clock)` value. ≥ the audio clock's per-callback quantization (~one cpal
+/// buffer) so steady-state wobble is fully absorbed, yet small enough that a
+/// seek / LATE / resume jump (raw moves further than this) is followed at
+/// once and the cadence re-bases — so this can never schedule meaningfully
+/// further from reality than the proven raw formula already did.
+const PRESENT_SMOOTH_NS: i64 = 40_000_000;
+
+/// How strongly the smoothed present time converges on raw (see the
+/// present block): 1/16 of the gap per frame.
+const PRESENT_PULL: i64 = 16;
+
+/// Cap on how far in the future a frame's present stamp may point (see the
+/// clamp in the present block). 250 ms ≈ 6 frames at 24 fps — well inside
+/// the direct codec's 8-buffer output pool, so SurfaceFlinger can never be
+/// handed enough far-future frames to drain it.
+const MAX_PRESENT_LEAD_NS: i64 = 250_000_000;
+
+/// Desktop pacing: the timer only has ms resolution (sd ≈ 0.85 ms
+/// measured), so the wait sleeps to within this and yield-spins the rest.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+const SPIN_NS: i64 = 1_500_000;
+
 pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
     // Pipeline generation id (one per play-loop (re)build). Tags HEALTH and
     // start/exit, so a superseded generation that did not tear down shows up
@@ -163,21 +225,6 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
     // the target is seen; pre-target frames are dropped (see `discard_below_us`).
     let mut reached_target = discard_below_us <= 0;
     let mut discarded = 0u32;
-    // Start rendering this many ms before the target PTS so the GPU has time
-    // to finish before the VSync deadline. The compositor (via
-    // eglPresentationTimeANDROID) then holds the frame until the exact VSync.
-    const RENDER_BUDGET_MS: u64 = 20;
-    // Desktop: how much earlier than RENDER_BUDGET_MS the raw-clock sleep
-    // wakes, leaving the rest to the smoothed wait (> the raw clock's p99
-    // per-frame wobble, ~9 ms measured on Windows).
-    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    const DESKTOP_WAKE_EARLY_MS: u64 = 15;
-    // Direct mode: how far ahead of its display time a frame is released to
-    // the Surface comes from `stats.present_lead` (display deadline + one
-    // vsync, capped while the decoder starves). A codec refusing input this
-    // long while no decoded frame waits here = every output buffer is out.
-    #[cfg(target_os = "android")]
-    const DECODER_STARVED_MS: u64 = 20;
     // Released frames, and the codec's rendered count, at the last stats tick
     // (per-second rates for the HUD / HEALTH line).
     #[cfg(target_os = "android")]
@@ -185,10 +232,6 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
     #[cfg(target_os = "android")]
     let mut last_rates: (u64, Option<u64>) = (0, crate::decoders::mediacodec::rendered_frames());
 
-    // Frames behind the last presented one are dropped up to this far back
-    // (see the BACKWARD check); a retry from the current position lands at
-    // most a segment back.
-    const BACKWARD_DROP_MAX_MS: u64 = 10_000;
     let mut backward_dropped = 0u32;
 
     let mut last_pts_ms = 0u64;
@@ -203,12 +246,6 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
     let mut drift_baseline: Option<(u64, u64)> = None;
     // Sink clock epoch the baseline belongs to (see AudioSink::clock_epoch).
     let mut drift_epoch = audio_sink.clock_epoch();
-    // No baseline before this: a starting (or freshly re-routed) output's
-    // position settles for about a second — timestamps converge on the real
-    // latency, so the position briefly runs faster than real time while the
-    // picture, paced on it, stays in sync. Measured from there that settling
-    // read as a permanent ~-150..-220 ms "drift" on Android.
-    const DRIFT_SETTLE: Duration = Duration::from_secs(2);
     let mut drift_settle_until: Option<Instant> = None;
     // Set when the timeline was held (pause, starvation): the gauge's wall
     // side drops the held span as measured by this loop, while the audio
@@ -246,10 +283,6 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
     // disconnect repro.
     let mut starving = false;
     let mut starvation_started: Option<Instant> = None;
-    // Frames presented more than this far after their clock time — visible as
-    // a per-frame lip-sync error even though nothing was dropped (the LATE
-    // drain only kicks in past 80 ms). Conformance gauge.
-    const LATE_FRAME_MS: u64 = 45;
     // Startup diagnostics: how long the first frame waited for the audio clock
     // to start moving, and where it landed relative to the target.
     let loop_started = Instant::now();
@@ -274,21 +307,6 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
     let mut vsync = crate::av_sync::VsyncCadence::new();
     #[cfg(target_arch = "wasm32")]
     let mut drew_this_tick = false;
-    // Max deviation of the smoothed present time from the raw `now + (pts −
-    // clock)` value. ≥ the audio clock's per-callback quantization (~one cpal
-    // buffer) so steady-state wobble is fully absorbed, yet small enough that a
-    // seek / LATE / resume jump (raw moves further than this) is followed at
-    // once and the cadence re-bases — so this can never schedule meaningfully
-    // further from reality than the proven raw formula already did.
-    const PRESENT_SMOOTH_NS: i64 = 40_000_000;
-    // How strongly the smoothed present time converges on raw (see the
-    // present block): 1/16 of the gap per frame.
-    const PRESENT_PULL: i64 = 16;
-    // Cap on how far in the future a frame's present stamp may point (see the
-    // clamp in the present block). 250 ms ≈ 6 frames at 24 fps — well inside
-    // the direct codec's 8-buffer output pool, so SurfaceFlinger can never be
-    // handed enough far-future frames to drain it.
-    const MAX_PRESENT_LEAD_NS: i64 = 250_000_000;
     // Playback master clock: audio-disciplined, 0-based, rebased to this
     // pipeline's timeline. Video paces to it; the same seam serves passthrough
     // / multichannel / other renderers (see MediaClock).
@@ -737,9 +755,6 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         if paced {
             let wake_ns = present_ns - RENDER_BUDGET_MS as i64 * 1_000_000;
-            // The timer only has ms resolution (sd ≈ 0.85 ms measured): sleep
-            // to within SPIN_NS, then yield-spin the rest.
-            const SPIN_NS: i64 = 1_500_000;
             let wait_ns = wake_ns - SPIN_NS - clock_monotonic_ns();
             if wait_ns > 0 {
                 tokio::select! {
