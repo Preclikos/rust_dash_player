@@ -61,11 +61,14 @@ jobs:
           (cd "$PLAYER_DIR" && bash player/scripts/build-ffmpeg.sh linux) || true
           PREFIX="$PLAYER_DIR/player/vendor/linux-x64"
           test -f "$PREFIX/lib/pkgconfig/libavcodec.pc" || { echo "vendored FFmpeg build failed"; exit 1; }
-          # FFMPEG_DIR, not just PKG_CONFIG_PATH: through pkg-config the
-          # build linked the runner's system FFmpeg (Ubuntu 6.1.1, seen by
-          # ffmpeg_smoke). ffmpeg-sys-next takes FFMPEG_DIR as the explicit
-          # lib + include location and skips pkg-config.
+          # The runner also has Ubuntu's FFmpeg 6.1 in /usr/lib, and another
+          # crate's link search puts that directory ahead of the vendored one:
+          # the binaries came out NEEDing libavcodec.so.60 (ffmpeg_smoke saw
+          # "6.1.1-3ubuntu5"). RUSTFLAGS -L comes first on the link line, the
+          # rpath pins the same directory at run time, and FFMPEG_DIR gives
+          # ffmpeg-sys-next its headers and libraries without pkg-config.
           {
+            echo "RUSTFLAGS=-L native=$PREFIX/lib -C link-arg=-Wl,-rpath,$PREFIX/lib"
             echo "FFMPEG_DIR=$PREFIX"
             echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig"
             echo "LD_LIBRARY_PATH=$PREFIX/lib"
