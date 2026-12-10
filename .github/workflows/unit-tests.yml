@@ -83,3 +83,13 @@ jobs:
 
       - name: Bridge tests
         run: cargo test -p bridge
+
+      - name: Which FFmpeg the test binaries load
+        if: failure()
+        run: |
+          for b in target/debug/deps/ffmpeg_smoke-*; do
+            [ -x "$b" ] || continue
+            echo "== $b"; readelf -d "$b" | grep -E 'NEEDED|RPATH|RUNPATH' || true
+            ldd "$b" | grep -E 'libav|libsw|libpostproc' || true
+          done
+          ls -la "$FFMPEG_DIR/lib/" | grep -E 'libavutil' || true
