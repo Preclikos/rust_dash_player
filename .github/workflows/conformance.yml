@@ -71,7 +71,14 @@ jobs:
           (cd "$PLAYER_DIR" && bash player/scripts/build-ffmpeg.sh linux) || true
           PREFIX="$PLAYER_DIR/player/vendor/linux-x64"
           test -f "$PREFIX/lib/pkgconfig/libavcodec.pc" || { echo "vendored FFmpeg build failed"; exit 1; }
+          # The runner also has Ubuntu's FFmpeg 6.1 in /usr/lib, which another
+          # crate's link search puts ahead of PKG_CONFIG_PATH's directory: the
+          # soak linked 6.1 (unit-tests.yml showed it). RUSTFLAGS -L comes
+          # first on the link line and the rpath pins it at run time, like the
+          # macOS job below.
           {
+            echo "RUSTFLAGS=-L native=$PREFIX/lib -C link-arg=-Wl,-rpath,$PREFIX/lib"
+            echo "FFMPEG_DIR=$PREFIX"
             echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig"
             echo "LD_LIBRARY_PATH=$PREFIX/lib"
           } >> "$GITHUB_ENV"
