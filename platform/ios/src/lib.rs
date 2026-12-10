@@ -46,6 +46,8 @@ type EventCb = extern "C" fn(*mut c_void, *const c_char);
 /// `Send`/`Sync`; the host keeps it valid until `rustplayer_player_destroy`
 /// returns, and [`IosHost`] never touches it after that, so we assert it.
 struct UserPtr(*mut c_void);
+// SAFETY: see above — valid until destroy, never used after it, and the
+// host's callbacks are safe to call from any thread (the C ABI contract).
 unsafe impl Send for UserPtr {}
 unsafe impl Sync for UserPtr {}
 
@@ -210,6 +212,13 @@ fn ffi_guard<R>(name: &str, default: R, body: impl FnOnce() -> R) -> R {
     }
 }
 
+/// The `Handle` behind a pointer from `rustplayer_player_create*`, or `None`
+/// for NULL.
+///
+/// # Safety
+/// `handle` must be NULL or a live handle `rustplayer_player_destroy` has not
+/// freed, for as long as the reference is used: the host must not destroy a
+/// player while another call on it is still running.
 unsafe fn handle_ref<'a>(handle: *mut c_void) -> Option<&'a Handle> {
     if handle.is_null() {
         None
@@ -218,6 +227,10 @@ unsafe fn handle_ref<'a>(handle: *mut c_void) -> Option<&'a Handle> {
     }
 }
 
+/// A C string from the host, lossily as UTF-8; NULL reads as empty.
+///
+/// # Safety
+/// `p` is NULL or a NUL-terminated string valid for the duration of the call.
 unsafe fn cstr(p: *const c_char) -> String {
     if p.is_null() {
         String::new()
@@ -229,7 +242,8 @@ unsafe fn cstr(p: *const c_char) -> String {
 /// Read a NUL-terminated flat `[k0,v0,k1,v1,...,NULL]` C array into pairs.
 /// A trailing key with no value (odd count before the NULL) is dropped.
 ///
-/// SAFETY: `headers` is either NULL or points to such an array, valid for the
+/// # Safety
+/// `headers` is either NULL or points to such an array, valid for the
 /// duration of this call.
 unsafe fn read_flat_headers(headers: *const *const c_char) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -501,6 +515,8 @@ pub extern "C" fn rustplayer_player_clock_position(
             return false;
         };
         let c = h.bridge.player().clock_position();
+        // SAFETY: each out-pointer is NULL or points to a writable value of
+        // its type owned by the caller (the C ABI contract of this call).
         unsafe {
             if !position_ms.is_null() {
                 *position_ms = c.position.as_millis() as i64;
@@ -646,6 +662,8 @@ pub extern "C" fn rustplayer_player_debug_text(handle: *mut c_void, events: u32)
 pub extern "C" fn rustplayer_string_free(s: *mut c_char) {
     ffi_guard("rustplayer_string_free", (), move || {
         if !s.is_null() {
+            // SAFETY: every string this library hands out comes from
+            // `CString::into_raw`, and the host frees each one once.
             unsafe {
                 drop(CString::from_raw(s));
             }
@@ -747,6 +765,7 @@ pub extern "C" fn rustplayer_player_set_font_cache_dir(handle: *mut c_void, dir:
         let dir = if dir.is_null() {
             None
         } else {
+            // SAFETY: non-NULL `dir` is a NUL-terminated path valid for the call.
             let s = unsafe { CStr::from_ptr(dir) }.to_string_lossy().into_owned();
             (!s.is_empty()).then(|| std::path::PathBuf::from(s))
         };
@@ -821,6 +840,8 @@ pub extern "C" fn rustplayer_player_destroy(handle: *mut c_void) {
             return;
         }
         let _guard = runtime().enter();
+        // SAFETY: `handle` came from `Box::into_raw` in create and is freed
+        // only here (see `handle_ref` for the calling rule).
         let h = unsafe { Box::from_raw(handle as *mut Handle) };
         h.bridge.shutdown();
         // The Swift side frees `user` right after this returns, while the
@@ -898,6 +919,8 @@ pub extern "C" fn rustplayer_resolve_key_complete(token: u64, key16: *const u8) 
             return;
         }
         let mut key = [0u8; 16];
+        // SAFETY: non-NULL `key16` points to 16 readable bytes (the C ABI
+        // contract of this call).
         unsafe { std::ptr::copy_nonoverlapping(key16, key.as_mut_ptr(), 16) };
         if let Some(tx) = resolve_registry().lock().unwrap().remove(&token) {
             let _ = tx.send(Ok(key));

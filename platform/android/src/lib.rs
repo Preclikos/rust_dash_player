@@ -164,6 +164,8 @@ impl BridgeHost for AndroidHost {
 /// `spawn_blocking` 'static boundary.
 fn vm_from_ndk_context() -> JavaVM {
     let ctx = ndk_context::android_context();
+    // SAFETY: `init_ndk_context` seeded ndk_context with this process's
+    // JavaVM, which lives as long as the process.
     unsafe { JavaVM::from_raw(ctx.vm().cast()) }
 }
 
@@ -207,6 +209,8 @@ fn init_ndk_context(env: &mut Env, context: &JObject) {
             .new_global_ref(context)
             .expect("new_global_ref(context)")
             .into_raw() as *mut c_void;
+        // SAFETY: the VM and the leaked global Context ref live for the rest
+        // of the process; this runs once (call_once).
         unsafe {
             ndk_context::initialize_android_context(vm.get_raw() as *mut c_void, ctx_raw);
         }
@@ -244,7 +248,7 @@ fn init_logging() {
 /// Unwinding out of an `extern "system"` function aborts the whole process, so
 /// before this guard any panic (a failed GPU adapter in nativeStart, an
 /// unexpected unwrap deeper down) killed the host app with no Java exception.
-/// The panic hook set in JNI_OnLoad still logs the message and location.
+/// The panic hook set in `init_logging` still logs the message and location.
 fn ffi_guard<R>(name: &str, default: R, body: impl FnOnce() -> R) -> R {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(r) => r,
@@ -276,6 +280,16 @@ fn with_env_or<'local, R>(
     }
 }
 
+/// The `Handle` behind a `jlong` from `nativeStart`, or `None` for 0.
+///
+/// # Safety
+/// `handle` must be 0 or a value `nativeStart` returned that
+/// `nativeDestroy` has not freed yet, and must stay so for as long as the
+/// returned reference is used. The AAR's `RustPlayer` guarantees it: every
+/// native call, `nativeDestroy` included, comes from the thread that owns
+/// the `RustPlayer` (the main thread), and `release()` zeroes the handle
+/// right after `nativeDestroy`. A host calling `NativeBridge` directly must
+/// keep the same rule: never destroy while another call on the handle runs.
 unsafe fn handle_ref<'a>(handle: jlong) -> Option<&'a Handle> {
     if handle == 0 {
         None
@@ -334,6 +348,8 @@ pub extern "system" fn Java_io_github_preclikos_rustplayer_NativeBridge_nativeSt
         let preferred_audio_language = opt_lang(env, &preferred_audio_lang);
         let preferred_subtitle_language = opt_lang(env, &preferred_subtitle_lang);
 
+        // SAFETY: `env` is this call's JNIEnv and the Surface a local ref valid
+        // for the call; the window comes back with a reference we own.
         let native_window = unsafe {
             ndk_sys::ANativeWindow_fromSurface(env.get_raw() as *mut _, surface.as_raw() as *mut _)
         };
@@ -347,11 +363,15 @@ pub extern "system" fn Java_io_github_preclikos_rustplayer_NativeBridge_nativeSt
         let video_window = if video_surface.is_null() {
             std::ptr::null_mut()
         } else {
+            // SAFETY: `env` is this call's JNIEnv and the Surface a local ref valid
+            // for the call; the window comes back with a reference we own.
             let w = unsafe {
                 ndk_sys::ANativeWindow_fromSurface(env.get_raw() as *mut _, video_surface.as_raw() as *mut _)
             };
             if w.is_null() {
                 log::error!("nativeStart: video ANativeWindow_fromSurface returned null");
+                // SAFETY: releases the one reference we took with ANativeWindow_fromSurface;
+                // nothing here uses the window after this (the player holds its own).
                 unsafe { ndk_sys::ANativeWindow_release(native_window) };
                 return 0;
             }
@@ -366,6 +386,8 @@ pub extern "system" fn Java_io_github_preclikos_rustplayer_NativeBridge_nativeSt
             Ok(vm) => vm,
             Err(e) => {
                 log::error!("nativeStart: get_java_vm: {}", e);
+                // SAFETY: releases the one reference we took with ANativeWindow_fromSurface;
+                // nothing here uses the window after this (the player holds its own).
                 unsafe {
                     ndk_sys::ANativeWindow_release(native_window);
                     if !video_window.is_null() {
@@ -379,6 +401,8 @@ pub extern "system" fn Java_io_github_preclikos_rustplayer_NativeBridge_nativeSt
             Ok(g) => g,
             Err(e) => {
                 log::error!("nativeStart: new_global_ref(provider): {}", e);
+                // SAFETY: releases the one reference we took with ANativeWindow_fromSurface;
+                // nothing here uses the window after this (the player holds its own).
                 unsafe {
                     ndk_sys::ANativeWindow_release(native_window);
                     if !video_window.is_null() {
@@ -412,6 +436,8 @@ pub extern "system" fn Java_io_github_preclikos_rustplayer_NativeBridge_nativeSt
                     player::PlayerErrorKind::UnsupportedGpu,
                     &detail,
                 ));
+                // SAFETY: releases the one reference we took with ANativeWindow_fromSurface;
+                // nothing here uses the window after this (the player holds its own).
                 unsafe {
                     ndk_sys::ANativeWindow_release(native_window);
                     if !video_window.is_null() {
@@ -922,6 +948,8 @@ pub extern "system" fn Java_io_github_preclikos_rustplayer_NativeBridge_nativeSe
         let new_window = if surface.is_null() {
             std::ptr::null_mut()
         } else {
+            // SAFETY: `env` is this call's JNIEnv and the Surface a local ref valid
+            // for the call; the window comes back with a reference we own.
             unsafe {
                 ndk_sys::ANativeWindow_fromSurface(env.as_raw() as *mut _, surface.as_raw() as *mut _)
             }
@@ -932,6 +960,8 @@ pub extern "system" fn Java_io_github_preclikos_rustplayer_NativeBridge_nativeSe
             .set_video_output_window(new_window as *mut c_void);
         let old = h.video_window.swap(new_window, Ordering::AcqRel);
         if !old.is_null() {
+            // SAFETY: releases the one reference we took with ANativeWindow_fromSurface;
+            // nothing here uses the window after this (the player holds its own).
             unsafe { ndk_sys::ANativeWindow_release(old) };
         }
     })
@@ -956,6 +986,8 @@ pub extern "system" fn Java_io_github_preclikos_rustplayer_NativeBridge_nativeSe
         let new_window = if surface.is_null() {
             std::ptr::null_mut()
         } else {
+            // SAFETY: `env` is this call's JNIEnv and the Surface a local ref valid
+            // for the call; the window comes back with a reference we own.
             unsafe {
                 ndk_sys::ANativeWindow_fromSurface(env.as_raw() as *mut _, surface.as_raw() as *mut _)
             }
@@ -968,6 +1000,8 @@ pub extern "system" fn Java_io_github_preclikos_rustplayer_NativeBridge_nativeSe
             .set_android_overlay_window(new_window as *mut c_void);
         let old = h.native_window.swap(new_window, Ordering::AcqRel);
         if !old.is_null() {
+            // SAFETY: releases the one reference we took with ANativeWindow_fromSurface;
+            // nothing here uses the window after this (the player holds its own).
             unsafe { ndk_sys::ANativeWindow_release(old) };
         }
     })
@@ -1130,6 +1164,8 @@ pub extern "system" fn Java_io_github_preclikos_rustplayer_NativeBridge_nativeDe
             return;
         }
         let _guard = runtime().enter();
+        // SAFETY: `handle` came from `Box::into_raw` in nativeStart and is
+        // freed only here (see `handle_ref` for the calling rule).
         let h = unsafe { Box::from_raw(handle as *mut Handle) };
         let Handle {
             bridge,
@@ -1142,6 +1178,8 @@ pub extern "system" fn Java_io_github_preclikos_rustplayer_NativeBridge_nativeDe
         drop(_host);
         let vwin = video_window.load(Ordering::Acquire);
         let native_window = native_window.load(Ordering::Acquire);
+        // SAFETY: releases the one reference we took with ANativeWindow_fromSurface;
+        // nothing here uses the window after this (the player holds its own).
         unsafe {
             if !native_window.is_null() {
                 ndk_sys::ANativeWindow_release(native_window);

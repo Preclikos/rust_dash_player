@@ -82,6 +82,8 @@ async fn settle(v: JsValue) -> Result<JsValue, JsValue> {
 /// single-threaded wasm the bound is unobservable — same contract as
 /// `player::rt` on this target.
 struct SendFut<T>(Pin<Box<dyn Future<Output = T>>>);
+// SAFETY: the wasm build has one thread (no atomics/shared memory), so the
+// future is never moved to or polled from another thread.
 unsafe impl<T> Send for SendFut<T> {}
 impl<T> Future for SendFut<T> {
     type Output = T;
@@ -115,6 +117,8 @@ struct WebHost {
     /// `host.resolveKey`.
     keys: HashMap<[u8; 16], [u8; 16]>,
 }
+// SAFETY: as for `SendFut`: one thread, so the `JsValue` is only ever
+// touched from the thread that created it.
 unsafe impl Send for WebHost {}
 unsafe impl Sync for WebHost {}
 
