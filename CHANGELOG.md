@@ -3,7 +3,7 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
-## Unreleased
+## 0.3.14
 
 ### All platforms
 
