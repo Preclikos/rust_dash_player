@@ -50,81 +50,53 @@ Set `LIBCLANG_PATH` to wherever `libclang` lives:
 
 ### 2. Build FFmpeg locally
 
+One script decides the FFmpeg version and configuration for every build —
+local, the player's CI, the iOS xcframework and the desktop hosts' release
+pipelines:
+
 ```bash
 # from repo root
-./player/scripts/build-ffmpeg.sh linux             # or windows / macos-arm64 / macos-x64
+./player/scripts/build-ffmpeg.sh linux             # or macos-arm64 / macos-x64
 ```
 
-Idempotent — bails fast if `player/vendor/<platform>/lib/pkgconfig/libavcodec.pc`
-already exists. To force a rebuild:
+It downloads FFmpeg 8.1.4 from ffmpeg.org (checked against its SHA-256),
+configures the minimal feature set the player uses, and installs into
+`$FFMPEG_CACHE/ffmpeg-8.1.4-r1/<platform>` (`FFMPEG_CACHE` defaults to
+`player/vendor`). A finished build carries a `.build-complete` stamp and is
+reused; an interrupted one is redone. Versions sit side by side, so moving
+between player versions never rebuilds over another one.
 
-```bash
-rm -rf player/vendor/<platform>/
-./player/scripts/build-ffmpeg.sh <platform>
-```
-
-Windows must run under msys64's MinGW64 bash:
+**Windows** builds use a pinned prebuilt of the same version instead (no
+bash toolchain needed), same layout and stamp:
 
 ```powershell
-$env:MSYSTEM = "MINGW64"
-C:\msys64\usr\bin\bash.exe -lc "cd $(cygpath -u $PWD) && ./player/scripts/build-ffmpeg.sh windows"
+player\scripts\ffmpeg-windows.ps1 -PrintEnv
 ```
 
-The script downloads FFmpeg 7.1.1 source from ffmpeg.org, runs
-`./configure` with the minimal feature set the player uses, builds,
-and installs into `player/vendor/<platform>/`. Output is shared libs:
+### 3. Point cargo at the build
 
-```
-player/vendor/linux-x64/
-  lib/libavcodec.so.61 libavutil.so.59 libswresample.so.5 …
-  lib/pkgconfig/libavcodec.pc …
-  include/libavcodec/avcodec.h …
-```
-
-### 3. Point cargo at the vendored build
-
-**Linux:**
+Both scripts print the build environment: `FFMPEG_DIR` (ffmpeg-sys-next
+takes headers and libraries from there), `PKG_CONFIG_PATH`, the library
+path and, on Linux/macOS, `RUSTFLAGS` with the build's directory first on
+the link line plus an rpath to it — a system FFmpeg in `/usr/lib` must not
+win the link.
 
 ```bash
-export FFMPEG_PREFIX="$PWD/player/vendor/linux-x64"
-export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig"
-export LD_LIBRARY_PATH="$FFMPEG_PREFIX/lib"
-export RUSTFLAGS="-L native=$FFMPEG_PREFIX/lib -C link-arg=-Wl,-rpath,\$ORIGIN/lib -C link-arg=-Wl,--disable-new-dtags"
+# Linux / macOS: export everything it prints
+eval "$(./player/scripts/build-ffmpeg.sh linux --print-env | sed 's/^/export /')"
 ```
-
-The three RUSTFLAGS together guarantee the vendored FFmpeg wins over
-anything on the host at both link and run time. `$ORIGIN/lib` rpath
-makes the binary load libs from `lib/` next to itself regardless of
-`LD_LIBRARY_PATH`.
-
-**Windows (PowerShell, GNU toolchain):**
 
 ```powershell
-$prefix = "$PWD\player\vendor\windows-x64"
-$env:LIBCLANG_PATH        = "C:\msys64\mingw64\bin"
-$env:PKG_CONFIG_PATH      = "$prefix\lib\pkgconfig"
-$env:LIBRARY_PATH         = "$prefix\lib"
-$env:PATH                 = "C:\msys64\mingw64\bin;$prefix\bin;$prefix\lib;$env:PATH"
-$env:PKG_CONFIG_ALLOW_CROSS = "1"
-$env:PKG_CONFIG_ALLOW_CROSS_x86_64_pc_windows_gnu = "1"
-$env:PKG_CONFIG_PATH_x86_64_pc_windows_gnu = $env:PKG_CONFIG_PATH
-$env:RUSTFLAGS = "-C link-arg=-static-libgcc -C link-arg=-static-libstdc++ -C link-arg=-Wl,-Bstatic -C link-arg=-lwinpthread -C link-arg=-Wl,-Bdynamic"
+# Windows
+player\scripts\ffmpeg-windows.ps1 -PrintEnv | ForEach-Object {
+    $k, $v = $_ -split '=', 2
+    if ($k -eq 'PATH+') { $env:PATH = "$v;$env:PATH" } else { Set-Item "env:$k" $v }
+}
 ```
 
-Use the GNU host toolchain so HOST == TARGET == `x86_64-pc-windows-gnu`
-— eliminates cross-compile detection in `ffmpeg-sys-next`'s build.rs.
-
-**macOS:**
-
-```bash
-export PREFIX="$PWD/player/vendor/macos-arm64"     # or macos-x64
-export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
-export PKG_CONFIG_ALLOW_CROSS=1                     # only on Intel host → arm64 target
-export RUSTFLAGS="-C link-arg=-Wl,-headerpad_max_install_names -C link-arg=-Wl,-rpath,@executable_path/lib"
-# Intel host targeting aarch64-apple-darwin needs an explicit -arch for cc shims:
-export CFLAGS_aarch64_apple_darwin="-arch arm64"
-export CXXFLAGS_aarch64_apple_darwin="-arch arm64"
-```
+A packaged app that ships the libraries next to its binary passes the
+rpath it needs: `--rpath '$ORIGIN'` (Linux) or `--rpath '@executable_path'`
+(macOS).
 
 ### 4. Build + smoke test
 
@@ -139,7 +111,7 @@ cargo test  -p player --test ffmpeg_smoke
 
 The smoke test asserts:
 
-- `av_version_info()` returns a 7.x string (catches accidental system-lib swap)
+- `av_version_info()` is the vendored major, 8.x (catches a system FFmpeg winning the link)
 - `avcodec_find_decoder_by_name` succeeds for `h264`, `hevc`, `aac`, `ac3`, `eac3`
 - `av_parser_init` opens parsers for `h264`, `hevc`, `aac`, `ac3`
 - `av_hwdevice_iterate_types` exposes the platform's hwaccel (VAAPI on Linux,
@@ -216,16 +188,17 @@ the gate's rules and how to run conformance locally: `docs/RELEASING.md`.
 
 ## When the FFmpeg version moves
 
-If we eventually need FFmpeg 8.x APIs in the player:
+1. In `player/scripts/build-ffmpeg.sh`: `FFMPEG_VERSION` and
+   `FFMPEG_SHA256` (from https://ffmpeg.org/releases/). Check `./configure
+   --help` of the new version against the flags the script passes — a
+   removed option fails configure (FFmpeg 8 dropped `postproc`).
+2. In `player/scripts/ffmpeg-windows.ps1`: the same version, a matching
+   prebuilt archive and its SHA-256.
+3. `EXPECTED_MAJOR` in `player/tests/ffmpeg_smoke.rs` on a major change.
+4. `ffmpeg-sys-next` generates its bindings from the installed headers at
+   build time; check the pinned version still builds against them (see the
+   comment on it in `player/Cargo.toml`).
 
-1. Bump `FFMPEG_VERSION` in `player/scripts/build-ffmpeg.sh` (and in
-   any downstream mirror).
-2. Bump `ffmpeg-next` / `ffmpeg-sys-next` versions in
-   `player/Cargo.toml` and `examples/desktop/Cargo.toml`.
-3. Bump the version-band assertion in
-   `player/tests/ffmpeg_smoke.rs::ffmpeg_version_is_in_7_x_series`.
-4. Sanity-check that `ffmpeg-next` for the new major exists on
-   crates.io with non-exhaustive match arms covering whatever
-   point-release variants the system headers ship — see the
-   `vendor/ffmpeg-next` patch history if you need to vendor + patch
-   temporarily.
+Every cache then builds the new version once; the old one stays for hosts
+still pinned to an older player.
+

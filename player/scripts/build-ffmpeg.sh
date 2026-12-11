@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Build FFmpeg 7.1.1 from source with the minimal config the player
-# crate relies on. Hosts that ship their own FFmpeg should mirror it —
-# keep both in sync if you tweak codec / hwaccel selection.
+# Build FFmpeg from source with the minimal config the player crate relies
+# on. The one place the FFmpeg version and configuration are decided: the
+# player's CI, the iOS xcframework and the desktop hosts' release pipelines
+# all run this script (Windows uses ffmpeg-windows.ps1, which pins a prebuilt
+# of the same version).
 #
 # What the player actually uses (grep ffmpeg_audio.rs / ffmpeg_hw.rs):
 #   - libavcodec   decoders: h264, hevc (video — software fallback);
@@ -14,15 +16,29 @@
 #   - libavutil    frame/packet/channel-layout types
 #   - libswresample audio resampling (AVCodec → cpal output)
 #   - libavfilter  linked, no filter graphs run
-# Disabled: postproc (GPL trigger), avdevice (no system I/O), all
-# external codec libs (x264/x265/vpx/aom/dav1d/…). No transitive deps,
-# bundle stays ~5–10 MB of shared objects per platform.
+# Disabled: avdevice (no system I/O), all external codec libs
+# (x264/x265/vpx/aom/dav1d/…). No transitive deps, bundle stays ~5–10 MB of
+# shared objects per platform.
 #
-# Usage: build-ffmpeg.sh <linux | windows | macos-x64 | macos-arm64
-#                         | ios-arm64 | ios-sim-arm64 | ios-sim-x64>
+# Usage: build-ffmpeg.sh <platform> [--print-env [--rpath <path>]]
+#   platform: linux | windows | macos-x64 | macos-arm64
+#             | ios-arm64 | ios-sim-arm64 | ios-sim-x64
+#   --print-env    after making sure the build exists, print KEY=VALUE lines
+#                  for $GITHUB_ENV (FFMPEG_DIR, FFMPEG_LIB, PKG_CONFIG_PATH,
+#                  the library path and RUSTFLAGS); logs go to stderr.
+#   --rpath <path> the run-time search path RUSTFLAGS bakes into binaries:
+#                  `prefix` (default, the build itself — tests and CI) or a
+#                  literal such as '$ORIGIN' or '@executable_path' for a
+#                  package that ships the libraries next to the binary.
 #
-# Idempotent: if vendor/<platform>/lib/pkgconfig/libavcodec.pc exists,
-# bails fast. To force rebuild: `rm -rf player/vendor/<platform>/`.
+# Where: $FFMPEG_CACHE/ffmpeg-<version>-r<rev>/<platform>, FFMPEG_CACHE
+# defaulting to player/vendor. CI points FFMPEG_CACHE outside the checkout
+# (checkout cleans it) so a build is made once per version and runner;
+# different versions sit side by side, so a host pinned to an older player
+# and the player's own CI never rebuild over each other.
+#
+# A build is complete when its .build-complete stamp exists (written last):
+# a failed or interrupted build is redone, a finished one is reused.
 #
 # iOS builds are STATIC + audio-only (the player decodes video with native
 # VideoToolbox; FFmpeg on iOS is only the AAC/AC-3/E-AC-3 audio path). Desktop
@@ -33,13 +49,33 @@
 #   windows:     msys64 mingw-w64-x86_64-toolchain + mingw-w64-x86_64-nasm
 #                + pkg-config + make; run through msys64 bash:
 #                `C:\msys64\usr\bin\bash.exe -lc './scripts/build-ffmpeg.sh windows'`
+#                (CI and hosts use ffmpeg-windows.ps1 instead)
 #   macos / ios: Xcode (full, for the iOS SDKs), brew install nasm pkg-config
 set -euo pipefail
 
-PLATFORM="${1:?usage: $0 <linux|windows|macos-x64|macos-arm64|ios-arm64|ios-sim-arm64|ios-sim-x64>}"
-FFMPEG_VERSION="7.1.1"
+PLATFORM="${1:?usage: $0 <linux|windows|macos-x64|macos-arm64|ios-arm64|ios-sim-arm64|ios-sim-x64> [--print-env [--rpath <path>]]}"
+shift
+PRINT_ENV=0
+RPATH=prefix
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --print-env) PRINT_ENV=1; shift ;;
+    --rpath) RPATH="$2"; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+# With --print-env stdout carries only the KEY=VALUE lines.
+if [ "$PRINT_ENV" = 1 ]; then exec 3>&1 1>&2; fi
+
+# The FFmpeg version (keep ffmpeg-windows.ps1 on the same one) and the
+# tarball's SHA-256 (https://ffmpeg.org/releases/). CONFIG_REV: bump when the
+# configure flags below change, so every cache builds afresh.
+FFMPEG_VERSION="8.1.4"
+FFMPEG_SHA256="8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac"
+CONFIG_REV=1
 # Script lives at player/scripts/build-ffmpeg.sh — go up to player/.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CACHE_DIR="${FFMPEG_CACHE:-$ROOT/vendor}/ffmpeg-$FFMPEG_VERSION-r$CONFIG_REV"
 
 # Defaults (desktop): shared libs, full decoder/parser set. iOS overrides these
 # to static + audio-only below.
@@ -49,7 +85,7 @@ PARSERS="h264,hevc,aac,ac3"
 
 case "$PLATFORM" in
   linux)
-    PREFIX="$ROOT/vendor/linux-x64"
+    PREFIX="$CACHE_DIR/linux-x64"
     JOBS="$(nproc 2>/dev/null || echo 4)"
     # Player's ffmpeg_hw.rs hits AV_HWDEVICE_TYPE_VAAPI on Linux —
     # requires libva-dev at build time + libva.so.2 at runtime
@@ -61,7 +97,7 @@ case "$PLATFORM" in
     )
     ;;
   windows)
-    PREFIX="$ROOT/vendor/windows-x64"
+    PREFIX="$CACHE_DIR/windows-x64-msys"
     JOBS="$(nproc 2>/dev/null || echo 4)"
     # `--enable-w32threads --disable-pthreads` makes FFmpeg use the
     # native Win32 threading API instead of winpthread directly. That
@@ -87,7 +123,7 @@ case "$PLATFORM" in
     )
     ;;
   macos-x64)
-    PREFIX="$ROOT/vendor/macos-x64"
+    PREFIX="$CACHE_DIR/macos-x64"
     JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
     EXTRA=(
       --install-name-dir=@rpath
@@ -95,7 +131,7 @@ case "$PLATFORM" in
     )
     ;;
   macos-arm64)
-    PREFIX="$ROOT/vendor/macos-arm64"
+    PREFIX="$CACHE_DIR/macos-arm64"
     JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
     # Cross-compile from Intel host to arm64. `-arch arm64` via
     # extra-cflags + extra-ldflags so it propagates to every cc + ld
@@ -123,7 +159,7 @@ case "$PLATFORM" in
     )
     ;;
   ios-arm64|ios-sim-arm64|ios-sim-x64)
-    PREFIX="$ROOT/vendor/$PLATFORM"
+    PREFIX="$CACHE_DIR/$PLATFORM"
     JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
     # iOS: STATIC libs (an app can't load arbitrary dylibs without embedding +
     # signing a framework) and AUDIO-ONLY (video = native VideoToolbox).
@@ -158,11 +194,42 @@ case "$PLATFORM" in
     ;;
 esac
 
-if [ -f "$PREFIX/lib/pkgconfig/libavcodec.pc" ]; then
-  echo "FFmpeg already built at $PREFIX — skipping"
-  ls "$PREFIX/lib/" | head
+STAMP="$PREFIX/.build-complete"
+
+print_env() {
+  [ "$PRINT_ENV" = 1 ] || return 0
+  local rp="$RPATH"
+  [ "$rp" = prefix ] && rp="$PREFIX/lib"
+  {
+    echo "FFMPEG_DIR=$PREFIX"
+    echo "FFMPEG_LIB=$PREFIX/lib"
+    echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig"
+    case "$PLATFORM" in
+      linux)
+        echo "LD_LIBRARY_PATH=$PREFIX/lib"
+        # -L first on the link line: the system FFmpeg in /usr/lib otherwise
+        # wins through another crate's link search.
+        echo "RUSTFLAGS=-L native=$PREFIX/lib -C link-arg=-Wl,-rpath,$rp -C link-arg=-Wl,--disable-new-dtags"
+        ;;
+      macos-*)
+        echo "PKG_CONFIG_ALLOW_CROSS=1"
+        echo "DYLD_LIBRARY_PATH=$PREFIX/lib"
+        echo "RUSTFLAGS=-L native=$PREFIX/lib -C link-arg=-Wl,-rpath,$rp"
+        ;;
+      ios-*)
+        echo "PKG_CONFIG_ALLOW_CROSS=1"
+        ;;
+    esac
+  } >&3
+}
+
+if [ -f "$STAMP" ]; then
+  echo "FFmpeg $FFMPEG_VERSION (r$CONFIG_REV) already built at $PREFIX"
+  print_env
   exit 0
 fi
+# A prefix without the stamp is a failed or interrupted build: start over.
+rm -rf "$PREFIX"
 
 SRC_PARENT="$PREFIX/src"
 BUILD="$PREFIX/build"
@@ -174,6 +241,15 @@ if [ ! -f "$SRC/configure" ]; then
   TARBALL="$SRC_PARENT/ffmpeg.tar.xz"
   curl -fL -o "$TARBALL" \
     "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz"
+  if command -v sha256sum >/dev/null; then
+    got="$(sha256sum "$TARBALL" | cut -d' ' -f1)"
+  else
+    got="$(shasum -a 256 "$TARBALL" | cut -d' ' -f1)"
+  fi
+  if [ "$got" != "$FFMPEG_SHA256" ]; then
+    echo "error: ffmpeg-$FFMPEG_VERSION.tar.xz has sha256 $got, expected $FFMPEG_SHA256" >&2
+    exit 1
+  fi
   tar -xJf "$TARBALL" -C "$SRC_PARENT"
   rm "$TARBALL"
 fi
@@ -185,7 +261,6 @@ mkdir -p "$PREFIX"
   "${LINK_KIND[@]}" \
   --disable-programs --disable-doc \
   --disable-htmlpages --disable-manpages --disable-podpages --disable-txtpages \
-  --disable-postproc \
   --disable-autodetect \
   --disable-everything \
   --enable-decoder="$DECODERS" \
@@ -205,9 +280,8 @@ make install
 # $PREFIX/lib/, /include/, /bin/ for cargo. Sources can be re-fetched
 # from ffmpeg.org on a re-configure.
 rm -rf "$BUILD" "$SRC_PARENT"
+echo "$FFMPEG_VERSION r$CONFIG_REV $PLATFORM" > "$STAMP"
 echo ""
 echo "FFmpeg $FFMPEG_VERSION installed to $PREFIX"
-echo "Libraries:"
-ls "$PREFIX/lib/" | grep -E '\.(so\.|dylib|dll\.a|a)$' | head
-echo "pkg-config files:"
-ls "$PREFIX/lib/pkgconfig/" | head
+ls "$PREFIX/lib/" || true
+print_env

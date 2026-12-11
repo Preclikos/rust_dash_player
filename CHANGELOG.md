@@ -3,6 +3,21 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
+## Unreleased
+
+### All platforms
+
+- **FFmpeg 8.1.4** (was 7.1.1) on Windows, Linux, macOS and iOS (audio).
+  `player/scripts/build-ffmpeg.sh` is the one place that decides the version
+  and configuration: CI, the iOS xcframework and desktop hosts all run it.
+  Builds go into a cache by version with a completion stamp (an interrupted
+  build is redone, a finished one reused; versions side by side), the
+  source is checked against its SHA-256, and `--print-env` gives the build
+  environment for a workflow. Windows uses `player/scripts/ffmpeg-windows.ps1`,
+  a pinned prebuilt of the same version with the same layout. Hosts building
+  with the player's FFmpeg on Linux/macOS: take the environment from
+  `--print-env` (the vendored `-L` must come first on the link line).
+
 ## 0.3.13
 
 ### All platforms

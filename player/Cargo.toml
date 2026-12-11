@@ -162,9 +162,9 @@ web-sys = { version = "0.3", features = [
 #
 # Not below 8.1: ffmpeg-sys-next 7.1.x ships a bindgen that breaks against
 # LLVM 22+ libclang (opaque struct shells with broken layout asserts under
-# rustc 1.95+). 9.0 matches the newer FFmpeg enum variants with wildcard arms,
-# which the vendored 8.1.0 patch used to add. The bindings are generated
-# against the system headers, so the FFmpeg 7.x libs the platforms ship work.
+# rustc 1.95+). 9.0 matches the newer FFmpeg enum variants with wildcard arms.
+# The bindings are generated at build time from the headers of the FFmpeg
+# it links (player/scripts/build-ffmpeg.sh, 8.1.4).
 # ffmpeg-sys-next is held at exactly 9.0.0: 9.0.1 moves to bindgen 0.73,
 # which emits the AMX `__tile1024i_str` with both `packed(64)` and
 # `align(64)` against the MinGW headers (E0587 + a failing layout assert),

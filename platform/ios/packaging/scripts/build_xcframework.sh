@@ -35,13 +35,16 @@ mkdir -p "$OUT_DIR"
 #   $1 rust target   $2 ffmpeg platform   $3 sdk   $4 arch   $5 min-version flag
 build_lib() {
     local rust_target="$1" ff_platform="$2" sdk="$3" arch="$4" min_flag="$5"
-    local ffprefix="$REPO_ROOT/player/vendor/$ff_platform"
     local sdk_path; sdk_path="$(xcrun --sdk "$sdk" --show-sdk-path)"
 
     # All diagnostics + sub-builds go to STDERR; the ONLY thing this function
     # writes to stdout is the merged-lib path (its captured return value).
+    # build-ffmpeg.sh builds (or reuses, see FFMPEG_CACHE) the static FFmpeg
+    # and names its prefix.
     echo "==> [$rust_target] FFmpeg ($ff_platform)" >&2
-    bash "$REPO_ROOT/player/scripts/build-ffmpeg.sh" "$ff_platform" >&2
+    local ffprefix
+    ffprefix="$(bash "$REPO_ROOT/player/scripts/build-ffmpeg.sh" "$ff_platform" --print-env | sed -n 's/^FFMPEG_DIR=//p')"
+    [ -n "$ffprefix" ] || { echo "FFmpeg build for $ff_platform failed" >&2; exit 1; }
 
     echo "==> [$rust_target] cargo build -p bridge-ios --release" >&2
     rustup target add "$rust_target" >/dev/null 2>&1

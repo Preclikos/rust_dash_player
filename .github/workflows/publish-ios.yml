@@ -49,8 +49,10 @@ jobs:
       - name: Ensure Rust iOS targets
         run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
 
+      # The static iOS FFmpeg slices come from player/scripts/build-ffmpeg.sh;
+      # the cache outside the checkout keeps them between runs.
       - name: Build XCFramework
-        run: bash platform/ios/packaging/scripts/build_xcframework.sh
+        run: FFMPEG_CACHE="$HOME/.cache/rustplayer-ffmpeg" bash platform/ios/packaging/scripts/build_xcframework.sh
 
       - name: Compute checksum
         id: cs

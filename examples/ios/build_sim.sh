@@ -67,11 +67,11 @@ case "$CLANG_ARCH" in
     x86_64) FFPLATFORM="ios-sim-x64" ;;
     *) echo "unsupported sim arch: $CLANG_ARCH" >&2; exit 1 ;;
 esac
-FFPREFIX="$REPO_ROOT/player/vendor/$FFPLATFORM"
 SDK_PATH="$(xcrun --sdk iphonesimulator --show-sdk-path)"
 
 echo "==> Ensuring vendored FFmpeg ($FFPLATFORM)"
-bash "$REPO_ROOT/player/scripts/build-ffmpeg.sh" "$FFPLATFORM"
+FFPREFIX="$(bash "$REPO_ROOT/player/scripts/build-ffmpeg.sh" "$FFPLATFORM" --print-env | sed -n 's/^FFMPEG_DIR=//p')"
+[ -n "$FFPREFIX" ] || { echo "FFmpeg build for $FFPLATFORM failed" >&2; exit 1; }
 
 # ffmpeg-sys-next builds for the iOS-sim target: pkg-config must find the
 # vendored .pc (cross + static), and bindgen needs the simulator sysroot to

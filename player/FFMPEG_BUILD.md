@@ -48,47 +48,34 @@ like `/usr/lib/llvm-18/lib`.
 ```bash
 # from player/ — pick your platform:
 ./scripts/build-ffmpeg.sh linux
-./scripts/build-ffmpeg.sh windows       # via C:\msys64\usr\bin\bash.exe -lc '...'
 ./scripts/build-ffmpeg.sh macos-arm64
 ./scripts/build-ffmpeg.sh macos-x64
+./scripts/build-ffmpeg.sh ios-arm64        # static, audio-only (also ios-sim-*)
 ```
 
-The script is idempotent: it bails fast if
-`player/vendor/<platform>/lib/pkgconfig/libavcodec.pc` already exists.
-To force a rebuild, `rm -rf player/vendor/<platform>/` first.
+The build lands in `$FFMPEG_CACHE/ffmpeg-<version>-r<rev>/<platform>`
+(`FFMPEG_CACHE` defaults to `player/vendor`) and is reused once its
+`.build-complete` stamp exists. CI keeps `FFMPEG_CACHE` outside the checkout
+(`$HOME/.cache/rustplayer-ffmpeg`).
 
-## Point cargo at the vendored build
+Windows uses `scripts/ffmpeg-windows.ps1`: a pinned prebuilt of the same
+version (LGPL shared, d3d11va/dxva2), same layout and stamp. Building from
+source under msys64 still works (`build-ffmpeg.sh windows`, into
+`windows-x64-msys`).
 
-### Linux
+## Point cargo at the build
 
 ```bash
-export FFMPEG_PREFIX="$PWD/player/vendor/linux-x64"
-export PKG_CONFIG_PATH="$FFMPEG_PREFIX/lib/pkgconfig"
-export LD_LIBRARY_PATH="$FFMPEG_PREFIX/lib"
-export RUSTFLAGS="-L native=$FFMPEG_PREFIX/lib -C link-arg=-Wl,-rpath,\$ORIGIN/lib -C link-arg=-Wl,--disable-new-dtags"
+eval "$(./scripts/build-ffmpeg.sh linux --print-env | sed 's/^/export /')"
 cargo build -p player
 ```
 
-### Windows (PowerShell, GNU toolchain)
-
-```powershell
-$prefix = "$PWD\player\vendor\windows-x64"
-$env:LIBCLANG_PATH      = "C:\msys64\mingw64\bin"
-$env:PKG_CONFIG_PATH    = "$prefix\lib\pkgconfig"
-$env:LIBRARY_PATH       = "$prefix\lib"
-$env:PATH               = "C:\msys64\mingw64\bin;$prefix\bin;$prefix\lib;$env:PATH"
-$env:PKG_CONFIG_ALLOW_CROSS = "1"
-cargo +stable-x86_64-pc-windows-gnu build -p player --target x86_64-pc-windows-gnu
-```
-
-### macOS
-
-```bash
-export PREFIX="$PWD/player/vendor/macos-arm64"      # or macos-x64
-export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig"
-export RUSTFLAGS="-C link-arg=-Wl,-headerpad_max_install_names -C link-arg=-Wl,-rpath,@executable_path/lib"
-cargo build -p player --target aarch64-apple-darwin
-```
+`--print-env` prints `FFMPEG_DIR`, `FFMPEG_LIB`, `PKG_CONFIG_PATH`, the
+library path and `RUSTFLAGS` (the build's `-L` first, so a system FFmpeg
+cannot win the link, plus an rpath: `--rpath prefix` by default, or e.g.
+`'$ORIGIN'` / `'@executable_path'` for a package shipping the libraries
+next to its binary). On Windows: `scripts\ffmpeg-windows.ps1 -PrintEnv`
+(or `-GithubEnv` in a workflow).
 
 ## Run the smoke test
 

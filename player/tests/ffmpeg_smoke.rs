@@ -12,18 +12,23 @@
 use ffmpeg_sys_next as sys;
 use std::ffi::{CStr, CString};
 
+/// FFmpeg major the player is built against: `FFMPEG_VERSION` in
+/// player/scripts/build-ffmpeg.sh (and ffmpeg-windows.ps1).
+const EXPECTED_MAJOR: char = '8';
+
 #[test]
-fn ffmpeg_version_is_in_7_x_series() {
-    // player/scripts/build-ffmpeg.sh builds FFmpeg 7.1 and the ffmpeg-next
-    // 9.0 bindings are generated against those headers. Anything else
-    // means cargo linked against a wrong system lib; the rest of this test
-    // file would give misleading results.
+fn ffmpeg_version_is_the_vendored_major() {
+    // Anything else means cargo linked against a wrong system lib (a CI
+    // runner's distro FFmpeg did exactly that); the rest of this test file
+    // would give misleading results.
     let v = unsafe { CStr::from_ptr(sys::av_version_info()) }
         .to_str()
         .expect("av_version_info should return UTF-8");
-    assert!(
-        v.starts_with('7') || v.starts_with("n7"),
-        "linked FFmpeg version {v:?} is not 7.x — see FFMPEG_BUILD.md \
+    let major = v.trim_start_matches('n').chars().next();
+    assert_eq!(
+        major,
+        Some(EXPECTED_MAJOR),
+        "linked FFmpeg version {v:?} is not {EXPECTED_MAJOR}.x — see FFMPEG_BUILD.md \
          for how to point cargo at the vendored build"
     );
 }

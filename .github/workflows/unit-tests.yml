@@ -5,6 +5,8 @@
 # run on the Linux runner before. Once this workflow has been green for a
 # while, fold it into conformance.yml so it gates releases too.
 #
+# FFmpeg comes from player/scripts/build-ffmpeg.sh, cached per version.
+#
 # Tests that need a GPU or a hardware decoder skip themselves when the
 # runner has none (test_support::skip_without_hw). Set PLAYER_TEST_REQUIRE_HW
 # on a runner known to have one to turn those skips into failures.
@@ -49,37 +51,12 @@ jobs:
           rustup show active-toolchain
           rustc --version
 
-      # Same vendored FFmpeg as conformance.yml (kept outside the workspace,
-      # which checkout cleans).
-      - name: Vendored FFmpeg (player toolchain)
-        run: |
-          set -e
-          PLAYER_DIR="$HOME/rust-dash-player-ffmpeg"
-          if [ ! -d "$PLAYER_DIR/.git" ]; then
-            git clone --depth 1 https://github.com/Preclikos/rust_dash_player.git "$PLAYER_DIR"
-          fi
-          (cd "$PLAYER_DIR" && bash player/scripts/build-ffmpeg.sh linux) || true
-          PREFIX="$PLAYER_DIR/player/vendor/linux-x64"
-          test -f "$PREFIX/lib/pkgconfig/libavcodec.pc" || { echo "vendored FFmpeg build failed"; exit 1; }
-          # The runner also has Ubuntu's FFmpeg 6.1 in /usr/lib, and another
-          # crate's link search puts that directory ahead of the vendored one:
-          # the binaries came out NEEDing libavcodec.so.60 (ffmpeg_smoke saw
-          # "6.1.1-3ubuntu5"). RUSTFLAGS -L comes first on the link line, the
-          # rpath pins the same directory at run time, and FFMPEG_DIR gives
-          # ffmpeg-sys-next its headers and libraries without pkg-config.
-          {
-            echo "RUSTFLAGS=-L native=$PREFIX/lib -C link-arg=-Wl,-rpath,$PREFIX/lib"
-            echo "FFMPEG_DIR=$PREFIX"
-            echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig"
-            echo "LD_LIBRARY_PATH=$PREFIX/lib"
-          } >> "$GITHUB_ENV"
-
-      - name: Which FFmpeg the build sees
-        run: |
-          pkg-config --modversion libavutil libavcodec || true
-          pkg-config --libs libavcodec || true
-          grep -h '^prefix=' "$PKG_CONFIG_PATH"/libavcodec.pc || true
-          ls "$FFMPEG_DIR/include/libavcodec/version.h" "$FFMPEG_DIR/lib/libavutil.so"*
+      # FFmpeg: player/scripts/build-ffmpeg.sh builds the pinned version once
+      # per runner into a cache outside the checkout (checkout cleans it) and
+      # prints the build environment (FFMPEG_DIR, PKG_CONFIG_PATH, library
+      # path, RUSTFLAGS with the vendored -L first and an rpath to it).
+      - name: FFmpeg (build-ffmpeg.sh, cached)
+        run: FFMPEG_CACHE="$HOME/.cache/rustplayer-ffmpeg" bash player/scripts/build-ffmpeg.sh linux --print-env >> "$GITHUB_ENV"
 
       - name: Engine tests (unit + player/tests)
         run: cargo test -p player --lib --tests

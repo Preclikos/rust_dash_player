@@ -58,30 +58,12 @@ jobs:
           rustup show active-toolchain
           rustc --version
 
-      # Same $HOME cache-clone trick as the desktop pipeline: checkout@v6
-      # cleans untracked files, so the vendored FFmpeg build must live
-      # outside the workspace to survive between runs.
-      - name: Vendored FFmpeg (player toolchain)
-        run: |
-          set -e
-          PLAYER_DIR="$HOME/rust-dash-player-ffmpeg"
-          if [ ! -d "$PLAYER_DIR/.git" ]; then
-            git clone --depth 1 https://github.com/Preclikos/rust_dash_player.git "$PLAYER_DIR"
-          fi
-          (cd "$PLAYER_DIR" && bash player/scripts/build-ffmpeg.sh linux) || true
-          PREFIX="$PLAYER_DIR/player/vendor/linux-x64"
-          test -f "$PREFIX/lib/pkgconfig/libavcodec.pc" || { echo "vendored FFmpeg build failed"; exit 1; }
-          # The runner also has Ubuntu's FFmpeg 6.1 in /usr/lib, which another
-          # crate's link search puts ahead of PKG_CONFIG_PATH's directory: the
-          # soak linked 6.1 (unit-tests.yml showed it). RUSTFLAGS -L comes
-          # first on the link line and the rpath pins it at run time, like the
-          # macOS job below.
-          {
-            echo "RUSTFLAGS=-L native=$PREFIX/lib -C link-arg=-Wl,-rpath,$PREFIX/lib"
-            echo "FFMPEG_DIR=$PREFIX"
-            echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig"
-            echo "LD_LIBRARY_PATH=$PREFIX/lib"
-          } >> "$GITHUB_ENV"
+      # FFmpeg: player/scripts/build-ffmpeg.sh builds the pinned version once
+      # per runner into a cache outside the checkout (checkout cleans it) and
+      # prints the build environment (FFMPEG_DIR, PKG_CONFIG_PATH, library
+      # path, RUSTFLAGS with the vendored -L first and an rpath to it).
+      - name: FFmpeg (build-ffmpeg.sh, cached)
+        run: FFMPEG_CACHE="$HOME/.cache/rustplayer-ffmpeg" bash player/scripts/build-ffmpeg.sh linux --print-env >> "$GITHUB_ENV"
 
       - name: Fetch conformance asset
         env:
@@ -133,29 +115,15 @@ jobs:
           rustup show active-toolchain
           rustc --version
 
-      - name: Vendored FFmpeg (player toolchain)
+      # FFmpeg: player/scripts/build-ffmpeg.sh, as on Linux.
+      - name: FFmpeg (build-ffmpeg.sh, cached)
         run: |
           set -e
           case "$(uname -m)" in
             arm64) ARCH=arm64 ;;
             *) ARCH=x64 ;;
           esac
-          PLAYER_DIR="$HOME/rust-dash-player-ffmpeg"
-          if [ ! -d "$PLAYER_DIR/.git" ]; then
-            git clone --depth 1 https://github.com/Preclikos/rust_dash_player.git "$PLAYER_DIR"
-          fi
-          (cd "$PLAYER_DIR" && bash player/scripts/build-ffmpeg.sh "macos-$ARCH") || true
-          PREFIX="$PLAYER_DIR/player/vendor/macos-$ARCH"
-          test -f "$PREFIX/lib/pkgconfig/libavcodec.pc" || { echo "vendored FFmpeg build failed"; exit 1; }
-          {
-            echo "PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig"
-            echo "PKG_CONFIG_ALLOW_CROSS=1"
-            echo "DYLD_LIBRARY_PATH=$PREFIX/lib"
-            # SIP strips DYLD_LIBRARY_PATH when cargo runs under the
-            # protected /bin/bash, so the @rpath dylibs must be found via an
-            # rpath baked into the binary.
-            echo "RUSTFLAGS=-L native=$PREFIX/lib -C link-arg=-Wl,-rpath,$PREFIX/lib"
-          } >> "$GITHUB_ENV"
+          FFMPEG_CACHE="$HOME/.cache/rustplayer-ffmpeg" bash player/scripts/build-ffmpeg.sh "macos-$ARCH" --print-env >> "$GITHUB_ENV"
 
       - name: Fetch conformance asset
         env:
