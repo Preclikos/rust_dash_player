@@ -135,7 +135,7 @@ pub(super) async fn video_prefetch(
         .segment_init
         .download(&http, RequestKind::InitSegment)
         .await
-        .map_err(|e| -> Box<dyn Error + Send + Sync> { format!("init download: {}", e).into() })?;
+        .map_err(|e| crate::net::with_context("init download", e.as_ref()))?;
     let init_data = init_dl.data;
 
     let hvcc_nalus = parse_hvcc_nalus(&init_data)
@@ -557,7 +557,7 @@ pub(super) async fn run_decode(
     let dl_err = flatten_task_result("video download_task", dl_res);
     let dec_err = flatten_task_result("video decoder_task", dec_res);
     match (dl_err, dec_err) {
-        (Some(dl), Some(dec)) => Err(format!("{dl} (decoder also failed: {dec})").into()),
+        (Some(dl), Some(dec)) => Err(crate::net::reworded(dl.as_ref(), format!("{dl} (decoder also failed: {dec})"))),
         (Some(e), None) | (None, Some(e)) => Err(e),
         (None, None) => Ok(()),
     }
@@ -662,7 +662,7 @@ pub(super) async fn audio_play(
         .segment_init
         .download(&http, RequestKind::InitSegment)
         .await
-        .map_err(|e| -> Box<dyn Error + Send + Sync> { format!("audio init download: {}", e).into() })?;
+        .map_err(|e| crate::net::with_context("audio init download", e.as_ref()))?;
     let init_data = init_dl.data;
 
     let track_crypto = setup_track_crypto(&init_data, decryptor, "audio").await?;
@@ -789,9 +789,7 @@ pub(super) async fn audio_passthrough_play(
         .segment_init
         .download(&http, RequestKind::InitSegment)
         .await
-        .map_err(|e| -> Box<dyn Error + Send + Sync> {
-            format!("audio init download: {}", e).into()
-        })?;
+        .map_err(|e| crate::net::with_context("audio init download", e.as_ref()))?;
     let init_data = init_dl.data;
     let track_crypto = setup_track_crypto(&init_data, decryptor, "audio").await?;
 

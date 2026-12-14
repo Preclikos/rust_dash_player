@@ -9,6 +9,10 @@ import RustPlayerFFI
 /// resolution. `intercept` defaults to passthrough; `resolveKey` is required.
 /// Mirrors the Rust `BridgeHost` provider hooks (and the Kotlin `PlayerBridge`).
 public protocol RustPlayerProvider: AnyObject {
+    /// Throw `RustLinkUnavailable` when the URL cannot be resolved (a link
+    /// service that is down or refuses): nothing is sent and a fatal error
+    /// arrives as `link_unavailable` with the reason. Any other error fails
+    /// the request as `interceptor`.
     func intercept(url: String, kind: RustPlayerRequestKind) async throws -> RustPreparedRequest
     func resolveKey(kid: Data) async throws -> Data
 }
@@ -17,6 +21,13 @@ public extension RustPlayerProvider {
     func intercept(url: String, kind: RustPlayerRequestKind) async throws -> RustPreparedRequest {
         RustPreparedRequest(url: url) // passthrough
     }
+}
+
+/// Thrown from `RustPlayerProvider.intercept` when the link cannot be
+/// resolved; see there.
+public struct RustLinkUnavailable: Error {
+    public let reason: String
+    public init(_ reason: String) { self.reason = reason }
 }
 
 /// What the interceptor wants fetched — the generic request-filter result
@@ -519,6 +530,8 @@ private let interceptCallback: rustplayer_intercept_cb = { user, url, kind, toke
             }
             let prepared = try await provider.intercept(url: urlStr, kind: reqKind)
             completeIntercept(token, prepared)
+        } catch let unavailable as RustLinkUnavailable {
+            rustplayer_intercept_unavailable(token, unavailable.reason)
         } catch {
             rustplayer_intercept_fail(token, error.localizedDescription)
         }

@@ -413,7 +413,7 @@ pub(super) async fn video_supervisor(
                     return Ok(());
                 }
                 res = &mut cur_handle => {
-                    let detail = match res {
+                    let (detail, request_kind) = match res {
                         Ok(Ok(())) => {
                             // Natural EOF — propagate so the keepalive
                             // frame_sender drops, the channel closes, and
@@ -421,8 +421,8 @@ pub(super) async fn video_supervisor(
                             log::info!("[video] supervisor: pipeline exited naturally; closing");
                             return Ok(());
                         }
-                        Ok(Err(e)) => e.to_string(),
-                        Err(e) => format!("pipeline task panicked: {}", e),
+                        Ok(Err(e)) => (e.to_string(), crate::net::request_error_kind(e.as_ref())),
+                        Err(e) => (format!("pipeline task panicked: {}", e), None),
                     };
                     if stop_flag.load(Ordering::Relaxed) {
                         // Teardown raced the failure — not an error.
@@ -469,7 +469,7 @@ pub(super) async fn video_supervisor(
                         *pending_resume.lock().unwrap() =
                             Some(Duration::from_millis(pos_now));
                         let _ = events.send(PlayerEvent::Error {
-                            kind: net_io::pipeline_error_kind(&detail),
+                            kind: net_io::pipeline_error_kind(&detail, request_kind),
                             detail: failures.summarize(&detail, &stats),
                         });
                         signal_stop(&stop_flag, &stop);
@@ -707,11 +707,11 @@ pub(super) async fn video_supervisor(
             }
             res = &mut cur_handle => {
                 // OLD ended before NEW even started; nothing to swap into.
-                let detail = match res {
+                let (detail, request_kind) = match res {
                     // Natural EOF during the prefetch: close as usual.
                     Ok(Ok(())) => return Ok(()),
-                    Ok(Err(e)) => e.to_string(),
-                    Err(e) => format!("pipeline task panicked: {}", e),
+                    Ok(Err(e)) => (e.to_string(), crate::net::request_error_kind(e.as_ref())),
+                    Err(e) => (format!("pipeline task panicked: {}", e), None),
                 };
                 signal_stop(&new_flag, &new_stop);
                 if stop_flag.load(Ordering::Relaxed) {
@@ -731,7 +731,7 @@ pub(super) async fn video_supervisor(
                 *pending_resume.lock().unwrap() = Some(Duration::from_millis(pos_now));
                 failures.push(pos_now, false, &detail);
                 let _ = events.send(PlayerEvent::Error {
-                    kind: net_io::pipeline_error_kind(&detail),
+                    kind: net_io::pipeline_error_kind(&detail, request_kind),
                     detail: failures.summarize(&format!("during an ABR switch: {detail}"), &stats),
                 });
                 signal_stop(&stop_flag, &stop);

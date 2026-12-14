@@ -111,8 +111,7 @@ impl BridgeHost for IosHost {
             return Err("player destroyed".into());
         }
         match rx.await {
-            Ok(Ok(p)) => Ok(p),
-            Ok(Err(m)) => Err(m.into()),
+            Ok(result) => result,
             Err(_) => Err("swift interceptor cancelled".into()),
         }
     }
@@ -140,7 +139,7 @@ fn next_token() -> u64 {
     TOKENS.fetch_add(1, Ordering::Relaxed)
 }
 
-type InterceptTx = oneshot::Sender<Result<PreparedRequest, String>>;
+type InterceptTx = oneshot::Sender<Result<PreparedRequest, BoxError>>;
 type ResolveTx = oneshot::Sender<Result<[u8; 16], String>>;
 
 fn intercept_registry() -> &'static Mutex<HashMap<u64, InterceptTx>> {
@@ -906,7 +905,20 @@ pub extern "C" fn rustplayer_intercept_fail(token: u64, message: *const c_char) 
     ffi_guard("rustplayer_intercept_fail", (), move || {
         let m = unsafe { cstr(message) };
         if let Some(tx) = intercept_registry().lock().unwrap().remove(&token) {
-            let _ = tx.send(Err(m));
+            let _ = tx.send(Err(m.into()));
+        }
+    })
+}
+
+/// The host could not resolve the link for this request (its link service is
+/// down or refused): nothing is sent, and the error the host gets, if
+/// playback cannot go on, is `link_unavailable` with `reason`.
+#[no_mangle]
+pub extern "C" fn rustplayer_intercept_unavailable(token: u64, reason: *const c_char) {
+    ffi_guard("rustplayer_intercept_unavailable", (), move || {
+        let reason = unsafe { cstr(reason) };
+        if let Some(tx) = intercept_registry().lock().unwrap().remove(&token) {
+            let _ = tx.send(Err(Box::new(bridge::LinkUnavailable(reason))));
         }
     })
 }

@@ -158,6 +158,7 @@ fn error_kinds_are_the_documented_strings() {
         (PlayerErrorKind::Network, "network"),
         (PlayerErrorKind::Http { status: 403 }, "http_403"),
         (PlayerErrorKind::Interceptor, "interceptor"),
+        (PlayerErrorKind::LinkUnavailable, "link_unavailable"),
         (PlayerErrorKind::LicenseResolver, "license_resolver"),
         (PlayerErrorKind::ManifestParse, "manifest_parse"),
         (PlayerErrorKind::Decoder, "decoder"),

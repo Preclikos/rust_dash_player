@@ -219,7 +219,7 @@ pub(super) async fn download_task(
                     // ~35 requests per dead URL, and the server's ban rules
                     // count distinct refused paths. A couple of retries (an
                     // expired link can come back renewed), then give up.
-                    if let Some(status) = client_error_status(&e.to_string()) {
+                    if let Some(status) = client_error_status(e.as_ref()) {
                         refusals += 1;
                         if refusals > MAX_SEGMENT_REFUSALS {
                             log::error!("[dl] segment {} refused (http {}) {} times, giving up", i, status, refusals);
@@ -266,11 +266,10 @@ pub(super) async fn download_task(
         }
     }
     if let Some(e) = gave_up {
-        return Err(format!(
-            "segment download gave up after {:?}: {}",
-            segment_retry_total, e
-        )
-        .into());
+        return Err(crate::net::with_context(
+            format!("segment download gave up after {segment_retry_total:?}"),
+            e.as_ref(),
+        ));
     }
     Ok(())
 }
@@ -303,12 +302,14 @@ pub(super) fn log_task_result<T, E: std::fmt::Display>(
 /// pipeline rebuild).
 pub(super) const LICENSE_ERROR_PREFIX: &str = "license resolve (";
 
-/// The error kind a failed pipeline reports for `detail`.
-pub(super) fn pipeline_error_kind(detail: &str) -> PlayerErrorKind {
+/// The error kind a failed pipeline reports: the licence when `detail` says
+/// it was refused, else what failed the request when a download gave up
+/// (`request`), else the decoder.
+pub(super) fn pipeline_error_kind(detail: &str, request: Option<PlayerErrorKind>) -> PlayerErrorKind {
     if detail.starts_with(LICENSE_ERROR_PREFIX) {
         PlayerErrorKind::LicenseResolver
     } else {
-        PlayerErrorKind::Decoder
+        request.unwrap_or(PlayerErrorKind::Decoder)
     }
 }
 
@@ -814,9 +815,7 @@ pub(super) async fn download_and_queue(
         None => segment.download_bytes(http, RequestKind::Segment).await,
     };
     drop(in_flight);
-    let (dl_data, dl_elapsed) = downloaded.map_err(|e| -> Box<dyn Error + Send + Sync> {
-        format!("segment download: {}", e).into()
-    })?;
+    let (dl_data, dl_elapsed) = downloaded.map_err(|e| crate::net::with_context("segment download", e.as_ref()))?;
     if let Some(s) = stats {
         // Video only: see `BandwidthEstimator` on why audio skews it.
         if matches!(track, crate::debug::Track::Video) {
@@ -876,9 +875,9 @@ const REFUSAL_BACKOFF: Duration = Duration::from_secs(2);
 
 /// The status of a refusal that retrying will not fix: a 4xx other than the
 /// timeouts and "slow down" ones (408, 425, 429), which the HTTP client
-/// already retries itself. From the error text (`http <status>`).
-pub(super) fn client_error_status(detail: &str) -> Option<u16> {
-    match super::text::request_error_kind(detail) {
+/// already retries itself.
+pub(super) fn client_error_status(e: &(dyn Error + 'static)) -> Option<u16> {
+    match crate::net::request_error_kind(e)? {
         PlayerErrorKind::Http { status } if (400..500).contains(&status) && !matches!(status, 408 | 425 | 429) => {
             Some(status)
         }
@@ -889,16 +888,28 @@ pub(super) fn client_error_status(detail: &str) -> Option<u16> {
 #[cfg(test)]
 mod refusal_tests {
     use super::client_error_status;
+    use crate::net::{BoxError, RequestError};
+    use crate::PlayerErrorKind;
+
+    fn refused(status: u16) -> BoxError {
+        Box::new(RequestError::new(PlayerErrorKind::Http { status }, format!("http {status}")))
+    }
 
     #[test]
     fn refusals_are_4xx_but_not_the_retryable_ones() {
-        assert_eq!(client_error_status("segment 3: http 404"), Some(404));
-        assert_eq!(client_error_status("http 400"), Some(400));
-        assert_eq!(client_error_status("http 403 (expired link)"), Some(403));
-        assert_eq!(client_error_status("http 429"), None);
-        assert_eq!(client_error_status("http 408"), None);
-        assert_eq!(client_error_status("http 503"), None);
-        assert_eq!(client_error_status("connection refused"), None);
+        assert_eq!(client_error_status(refused(404).as_ref()), Some(404));
+        assert_eq!(client_error_status(refused(400).as_ref()), Some(400));
+        assert_eq!(client_error_status(refused(429).as_ref()), None);
+        assert_eq!(client_error_status(refused(408).as_ref()), None);
+        assert_eq!(client_error_status(refused(503).as_ref()), None);
+        let refused_connection: BoxError = Box::new(RequestError::new(PlayerErrorKind::Network, "connection refused"));
+        assert_eq!(client_error_status(refused_connection.as_ref()), None);
+        // Wrapped on its way up, it is still the same refusal.
+        let wrapped = crate::net::with_context("segment download", refused(403).as_ref());
+        assert_eq!(client_error_status(wrapped.as_ref()), Some(403));
+        // A message that only mentions a status is not one.
+        let text: BoxError = "decoder said http 404".into();
+        assert_eq!(client_error_status(text.as_ref()), None);
     }
 }
 

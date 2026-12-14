@@ -24,7 +24,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 
 // Provider-facing types re-exported so a shell implements `BridgeHost` against
 // a single import path (`bridge::bridge::{BoxError, PreparedRequest, …}`).
-pub use player::{BoxError, PreparedRequest, RequestKind};
+pub use player::{BoxError, LinkUnavailable, PreparedRequest, RequestKind};
 
 use player::{
     AbrStrategy, LicenseResolver, Player, PlayerEvent, RequestInterceptor, Tracks,
@@ -885,6 +885,7 @@ fn error_kind(k: &player::PlayerErrorKind) -> String {
         player::PlayerErrorKind::Network => "network".to_string(),
         player::PlayerErrorKind::Http { status } => format!("http_{status}"),
         player::PlayerErrorKind::Interceptor => "interceptor".to_string(),
+        player::PlayerErrorKind::LinkUnavailable => "link_unavailable".to_string(),
         player::PlayerErrorKind::LicenseResolver => "license_resolver".to_string(),
         player::PlayerErrorKind::ManifestParse => "manifest_parse".to_string(),
         player::PlayerErrorKind::Decoder => "decoder".to_string(),

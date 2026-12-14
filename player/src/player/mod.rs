@@ -131,6 +131,14 @@ pub(crate) struct BufferPlan {
 
 /// The plan for `cfg` given the representation's typical segment duration
 /// and bitrate (0 = unknown).
+/// The error kind of a manifest or track-tree load that failed: what failed
+/// the request when a download did (network, HTTP status, interceptor, a
+/// link the host could not resolve), `ManifestParse` when the MPD itself is
+/// the problem.
+fn load_error_kind(e: &(dyn Error + 'static)) -> PlayerErrorKind {
+    crate::net::request_error_kind(e).unwrap_or(PlayerErrorKind::ManifestParse)
+}
+
 fn plan_buffer(cfg: &BufferConfig, segment_secs: f64, bandwidth_bps: u64) -> BufferPlan {
     let by_time = segments_for_target(cfg.max_secs, segment_secs);
     let segment_bytes = (bandwidth_bps as f64 * segment_secs / 8.0) as u64;
@@ -1193,7 +1201,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         let manifest = match manifest {
             Ok(m) => m,
             Err(e) => {
-                self.emit_error(PlayerErrorKind::ManifestParse, format!("manifest: {}", e));
+                self.emit_error(load_error_kind(e.as_ref()), format!("manifest: {}", e));
                 return Err(e);
             }
         };
@@ -1272,7 +1280,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         let mut tracks = match Tracks::new(base_url, &manifest.mpd, &manifest.content, &self.http).await {
             Ok(t) => t,
             Err(e) => {
-                self.emit_error(PlayerErrorKind::ManifestParse, format!("tracks: {}", e));
+                self.emit_error(load_error_kind(e.as_ref()), format!("tracks: {}", e));
                 return Err(e);
             }
         };
@@ -4031,6 +4039,74 @@ hi
         false
     }
 
+    /// The first `Error` event within a few seconds.
+    async fn first_error(events: &mut broadcast::Receiver<PlayerEvent>) -> Option<(PlayerErrorKind, String)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while let Ok(Ok(ev)) = tokio::time::timeout_at(deadline, events.recv()).await {
+            if let PlayerEvent::Error { kind, detail } = ev {
+                return Some((kind, detail));
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn a_manifest_the_server_refuses_is_reported_as_the_refusal() {
+        let mut player = test_player();
+        let mut events = player.events();
+        let url = not_found_server().await.replace("script.ass", "manifest.mpd");
+        assert!(player.open_url(&url).await.is_err());
+        let (kind, _) = first_error(&mut events).await.expect("an error event");
+        assert_eq!(kind, PlayerErrorKind::Http { status: 404 }, "not manifest_parse");
+    }
+
+    #[tokio::test]
+    async fn an_unparsable_manifest_is_manifest_parse() {
+        let mut player = test_player();
+        let mut events = player.events();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(Ok("<html>not an MPD</html>".to_string())).unwrap();
+        *player.manifest_prefetch.lock().unwrap() = Some(("http://x/m.mpd".to_string(), rx));
+        assert!(player.open_url("http://x/m.mpd").await.is_err());
+        let (kind, _) = first_error(&mut events).await.expect("an error event");
+        assert_eq!(kind, PlayerErrorKind::ManifestParse);
+    }
+
+    #[tokio::test]
+    async fn a_link_the_host_cannot_resolve_is_reported_as_such_and_never_sent() {
+        /// Resolves nothing but the manifest, like a host whose link
+        /// service is down.
+        struct NoLinks;
+        #[async_trait::async_trait]
+        impl RequestInterceptor for NoLinks {
+            async fn intercept(&self, url: String, kind: RequestKind) -> Result<crate::net::PreparedRequest, crate::net::BoxError> {
+                match kind {
+                    RequestKind::Manifest => Ok(crate::net::PreparedRequest { url, ..Default::default() }),
+                    _ => Err(Box::new(crate::net::LinkUnavailable("link service answered 503".into()))),
+                }
+            }
+        }
+        let mut player = test_player();
+        player.set_request_interceptor(Arc::new(NoLinks));
+        let mut events = player.events();
+        // Sent anyway, the index request would come back 404 from here.
+        let base = not_found_server().await.replace("script.ass", "");
+        let mpd = r#"<MPD mediaPresentationDuration="PT600S"><Period id="0">
+<AdaptationSet id="1" contentType="audio" lang="cs">
+<Representation id="1" bandwidth="128000" codecs="mp4a.40.2" mimeType="audio/mp4" audioSamplingRate="48000"><BaseURL>a.mp4</BaseURL><SegmentBase indexRange="100-199"><Initialization range="0-99"/></SegmentBase></Representation>
+</AdaptationSet>
+</Period></MPD>"#;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(Ok(mpd.to_string())).unwrap();
+        let url = format!("{base}m.mpd");
+        *player.manifest_prefetch.lock().unwrap() = Some((url.clone(), rx));
+        player.open_url(&url).await.expect("the manifest itself is fine");
+        assert!(player.prepare().await.is_err());
+        let (kind, detail) = first_error(&mut events).await.expect("an error event");
+        assert_eq!(kind, PlayerErrorKind::LinkUnavailable, "{detail}");
+        assert!(detail.contains("link service answered 503"), "the host's reason reaches the host: {detail}");
+    }
+
     #[tokio::test]
     async fn a_styled_subtitle_track_holds_playback_while_it_downloads() {
         let player = test_player();
@@ -4063,14 +4139,6 @@ hi
         player.set_subtitle_track(&ass_track(&url));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(player.is_paused());
-    }
-
-    #[test]
-    fn subtitle_request_errors_are_classified() {
-        assert_eq!(request_error_kind("script http://x/a.ass: http 404"), PlayerErrorKind::Http { status: 404 });
-        assert_eq!(request_error_kind("essential font http://x/f.ttf: http 503"), PlayerErrorKind::Http { status: 503 });
-        assert_eq!(request_error_kind("script http://x/a.ass: interceptor timeout (10000ms)"), PlayerErrorKind::Interceptor);
-        assert_eq!(request_error_kind("script http://x/a.ass: error sending request"), PlayerErrorKind::Network);
     }
 
     #[tokio::test]

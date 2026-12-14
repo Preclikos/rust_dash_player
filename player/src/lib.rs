@@ -64,8 +64,9 @@ pub use subtitle_style::{SubtitleAnchor, SubtitleStyle};
 /// [`Player::add_external_subtitle_track`].
 pub use parsers::sidecar::{SidecarError, SubtitleFormat};
 pub use net::{
-    tls_client, BoxError, HttpClient, LicenseResolver, NoopInterceptor, PreparedRequest,
-    RequestInterceptor, RequestKind, RetryPolicy,
+    request_error_kind, tls_client, with_context, BoxError, HttpClient, LicenseResolver,
+    LinkUnavailable, NoopInterceptor, PreparedRequest, RequestError, RequestInterceptor,
+    RequestKind, RetryPolicy,
 };
 /// Physical (device-pixel) size of the render target. A tiny owned type so the
 

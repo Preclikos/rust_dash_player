@@ -144,6 +144,9 @@ typedef struct {
 // the call.
 void rustplayer_intercept_complete(uint64_t token, const RustPlayerPreparedRequest *prepared);
 void rustplayer_intercept_fail(uint64_t token, const char *message);
+// The link for this request cannot be resolved: nothing is sent, and a fatal
+// error is reported as kind "link_unavailable" with `reason`.
+void rustplayer_intercept_unavailable(uint64_t token, const char *reason);
 void rustplayer_resolve_key_complete(uint64_t token, const uint8_t *key16);
 void rustplayer_resolve_key_fail(uint64_t token, const char *message);
 

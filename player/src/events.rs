@@ -157,6 +157,11 @@ pub enum PlayerErrorKind {
     Http { status: u16 },
     /// `RequestInterceptor::intercept` returned `Err` (or timed out).
     Interceptor,
+    /// The host's interceptor could not resolve the link to fetch (it
+    /// returned [`LinkUnavailable`](crate::LinkUnavailable)): its link
+    /// service is down or refused. Nothing was sent; the detail carries the
+    /// host's reason.
+    LinkUnavailable,
     /// `LicenseResolver::resolve` returned `Err` (or timed out).
     LicenseResolver,
     /// MPD parse failed or has unsupported structure (e.g. multi-period).

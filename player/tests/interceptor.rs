@@ -180,3 +180,41 @@ async fn callback_timeout_fires_when_interceptor_hangs() {
         msg
     );
 }
+
+#[tokio::test]
+async fn failed_requests_say_what_failed_them() {
+    use player::{request_error_kind, LinkUnavailable, PlayerErrorKind};
+
+    struct Fails(fn() -> BoxError);
+    #[async_trait]
+    impl RequestInterceptor for Fails {
+        async fn intercept(&self, _url: String, _kind: RequestKind) -> Result<PreparedRequest, BoxError> {
+            Err((self.0)())
+        }
+    }
+    async fn kind_with(interceptor: Arc<dyn RequestInterceptor>) -> Option<PlayerErrorKind> {
+        let http = HttpClient::new();
+        http.set_interceptor(interceptor);
+        let e = http
+            .get("https://example.invalid/a.mp4".to_string(), RequestKind::Segment)
+            .await
+            .expect_err("the interceptor fails it");
+        request_error_kind(e.as_ref())
+    }
+
+    assert_eq!(
+        kind_with(Arc::new(Fails(|| Box::new(LinkUnavailable("expired".into()))))).await,
+        Some(PlayerErrorKind::LinkUnavailable)
+    );
+    assert_eq!(kind_with(Arc::new(Fails(|| "token refresh failed".into()))).await, Some(PlayerErrorKind::Interceptor));
+
+    // Nothing listens on a port that was just freed: a network error.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let http = HttpClient::new();
+    http.set_retry_policy(player::RetryPolicy { max_attempts: 1, ..Default::default() });
+    let e = http
+        .get(format!("http://127.0.0.1:{port}/a.mp4"), RequestKind::Segment)
+        .await
+        .expect_err("nothing listens there");
+    assert_eq!(request_error_kind(e.as_ref()), Some(PlayerErrorKind::Network));
+}

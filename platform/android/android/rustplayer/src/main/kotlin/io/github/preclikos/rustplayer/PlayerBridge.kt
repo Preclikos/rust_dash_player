@@ -10,7 +10,8 @@ import android.util.Log
  *
  * Native call shapes (kept in lock-step with platform/android/src/lib.rs):
  *  - onEvent(json)                 — one player event, unified JSON
- *  - onRequest(url, kind) -> [..]  — flat [finalUrl, k1, v1, …]; identity = [url]
+ *  - onRequest(url, kind) -> [..]  — flat [finalUrl, k1, v1, …]; identity = [url];
+ *                                    not to be sent = ["", "link_unavailable" | "interceptor", reason]
  *  - resolveKey(kid) -> ByteArray? — 16-byte key, or null
  */
 class PlayerBridge(
@@ -35,9 +36,11 @@ class PlayerBridge(
         }
         val prepared = try {
             provider.onRequest(url, type)
+        } catch (e: LinkUnavailableException) {
+            return arrayOf("", "link_unavailable", e.reason)
         } catch (e: Exception) {
             Log.e(TAG, "onRequest threw: ${e.message}")
-            return arrayOf(url)
+            return arrayOf("", "interceptor", "onRequest threw: ${e.message ?: e.javaClass.simpleName}")
         }
         val out = ArrayList<String>(1 + prepared.headers.size * 2)
         out.add(prepared.url)

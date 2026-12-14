@@ -86,6 +86,8 @@ const player = await RustPlayer.create(canvas, manifestUrl, {
   onEvent(json) { /* unified event JSON — see bridge::event_to_json */ },
   async resolveKey(kidHex) { return keyHex; },          // ClearKey lookup (raw keys)
   async intercept(url, kind) { return { url, headers: [['Authorization', '…']] }; }, // optional
+  // a link the host cannot resolve: return { unavailable: 'reason' } — nothing is sent,
+  // and a fatal error arrives as kind "link_unavailable" with the reason
 }, { clearKeys: { kidHex: keyHex }, startPositionMs: 0, autoSelectSubtitle: false });
 // Wrapped keys instead of raw ones (docs/CLEARKEY_WRAPPED_LICENCE.md): the player
 // POSTs to the endpoint itself (headers via intercept(url, "license")) and unwraps

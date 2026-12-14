@@ -17,9 +17,7 @@ impl Manifest {
         let content = http
             .get_text(url, RequestKind::Manifest)
             .await
-            .map_err(|e| -> Box<dyn std::error::Error> {
-                format!("manifest download: {}", e).into()
-            })?;
+            .map_err(|e| -> Box<dyn std::error::Error> { crate::net::with_context("manifest download", e.as_ref()) })?;
         Self::from_content(content)
     }
 

@@ -334,6 +334,14 @@ Implemented exactly as originally specced — summary:
   through `crypto.subtle`).
 - Both callbacks are time-boxed (~10 s, `set_callback_timeout`);
   failures surface as `Error { Interceptor | LicenseResolver }`.
+- A link the interceptor cannot resolve (the host's link service is down or
+  refuses): return `Err(Box::new(LinkUnavailable(reason)))`. Nothing is sent
+  and nothing is retried by the HTTP client; a fatal stop reports
+  `Error { LinkUnavailable }` with the reason. Shells: throw
+  `LinkUnavailableException(reason)` from `onRequest` (Android), throw
+  `RustLinkUnavailable(reason)` from `intercept` (iOS), return
+  `{ unavailable: reason }` from `intercept` (web). Never send the player
+  to a placeholder URL instead: the error would read as a network failure.
 - Retry policy for transient HTTP/transport errors:
   `set_retry_policy(RetryPolicy)` — defaults 3 attempts, 250 ms initial,
   ×2 backoff, ±20 % jitter; retryable statuses 408/425/429/5xx.
@@ -676,12 +684,14 @@ Desktop test shell: drop a `.ass` (or a font file) on the window,
 
 | Situation | Behaviour | Surfaced as |
 |---|---|---|
-| Manifest non-2xx after retries | error from `open_url` | `Http { status }` |
+| Manifest or segment index (sidx) download fails in `open_url` / `prepare` | error from the call | what failed it: `Network`, `Http { status }`, `Interceptor`, `LinkUnavailable` |
+| MPD unreadable, no playable representation | error from `open_url` / `prepare` | `ManifestParse` |
 | Segment transient (408/425/429/5xx, transport) | retried per `RetryPolicy` | `GlitchRecovered` on success |
 | Segment 401/403/404 | not retried | `Http { status }` |
 | Interceptor / resolver `Err` or timeout | not retried | `Interceptor` / `LicenseResolver` |
+| Interceptor returns `LinkUnavailable` | not sent, not retried by the HTTP client | `LinkUnavailable` |
 | Multi-period MPD | rejected in `open_url` | `ManifestParse` |
-| Video pipeline death mid-play | internal retry from current position (3×, backoff, budget refills with progress) | `Buffering { Stall }` while retrying; `Error { Decoder }` + parked resume position when exhausted |
+| Video pipeline death mid-play | internal retry from current position (3×, backoff, budget refills with progress) | `Buffering { Stall }` while retrying; when exhausted, an `Error` + parked resume position: of the kind that failed the last download (`Network`, `Http`, `LinkUnavailable`, …) when downloads gave up, `Decoder` otherwise |
 | DV profile 5 without platform DV decoder | rejected at pipeline start | `Decoder` (Android: clear message) |
 | GPU without OpenGL ES 3.0 (Android: Mali-450 on older Amlogic boxes, e.g. Mi Box 4) | with a video Surface: plays without a GPU (direct-mode video, CPU-composited subtitles); without one: no player is created, `isStarted == false` | nothing / `UnsupportedGpu` (`onError("gpu_unsupported", …)`), permanent for the device, do not retry |
 | Natural end | — | `EndOfStream` (guaranteed NOT emitted for error stops) |

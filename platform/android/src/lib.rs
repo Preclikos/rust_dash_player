@@ -112,6 +112,17 @@ impl BridgeHost for AndroidHost {
                     arr.get_element(env, i)?.try_to_string(env)
                 };
                 let new_url = elem(env, 0)?;
+                if new_url.is_empty() {
+                    // ["", kind, reason]: the host says not to send it.
+                    let (kind, reason) = match len {
+                        3.. => (elem(env, 1)?, elem(env, 2)?),
+                        _ => (String::new(), String::new()),
+                    };
+                    return Err(match kind.as_str() {
+                        "link_unavailable" => Box::new(player::LinkUnavailable(reason)) as BoxError,
+                        _ => reason.into(),
+                    });
+                }
                 let mut headers = Vec::new();
                 let mut i = 1;
                 while i + 1 < len {

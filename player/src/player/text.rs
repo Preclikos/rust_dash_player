@@ -24,29 +24,15 @@ impl std::fmt::Display for SubtitleLoadError {
 impl Error for SubtitleLoadError {}
 
 impl SubtitleLoadError {
-    /// A download of `what` that failed with the HTTP client's error `e`.
-    fn fetch(what: &str, e: impl std::fmt::Display) -> Box<Self> {
-        let detail = format!("{what}: {e}");
-        Box::new(Self { kind: request_error_kind(&detail), detail })
+    /// A download of `what` that failed with the HTTP client's error `e`;
+    /// the kind is what failed the request.
+    fn fetch(what: &str, e: crate::net::BoxError) -> Box<Self> {
+        let kind = crate::net::request_error_kind(e.as_ref()).unwrap_or(PlayerErrorKind::Other);
+        Box::new(Self { kind, detail: format!("{what}: {e}") })
     }
 
     fn other(detail: String) -> Box<Self> {
         Box::new(Self { kind: PlayerErrorKind::Other, detail })
-    }
-}
-
-/// The error kind of a failed request, from the HTTP client's error text
-/// (`http <status>` for a refused request, `interceptor…` for the host's
-/// interceptor, anything else is the network).
-pub(super) fn request_error_kind(detail: &str) -> PlayerErrorKind {
-    let status = detail.match_indices("http ").find_map(|(i, _)| {
-        let digits = detail[i + 5..].get(..3)?;
-        digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok()).flatten()
-    });
-    match status {
-        Some(status) => PlayerErrorKind::Http { status },
-        None if detail.contains("interceptor") => PlayerErrorKind::Interceptor,
-        None => PlayerErrorKind::Network,
     }
 }
 

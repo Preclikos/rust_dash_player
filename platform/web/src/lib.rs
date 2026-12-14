@@ -26,7 +26,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bridge::{BoxError, BridgeHandle, BridgeHost, PreparedRequest, RequestKind, StartConfig};
+use bridge::{self, BoxError, BridgeHandle, BridgeHost, PreparedRequest, RequestKind, StartConfig};
 use js_sys::{Function, Promise, Reflect};
 use player::{AbrVideoProfile, Player};
 use wasm_bindgen::prelude::*;
@@ -123,7 +123,7 @@ unsafe impl Send for WebHost {}
 unsafe impl Sync for WebHost {}
 
 impl WebHost {
-    fn intercept_js(&self, url: String, kind: RequestKind) -> SendFut<Result<PreparedRequest, String>> {
+    fn intercept_js(&self, url: String, kind: RequestKind) -> SendFut<Result<PreparedRequest, BoxError>> {
         let host = self.host.clone();
         SendFut(Box::pin(async move {
             let Some(f) = get_fn(&host, "intercept") else {
@@ -144,12 +144,16 @@ impl WebHost {
             }
             // A bare string is a rewritten URL; an object may carry
             // `url` and `headers` (array of [name, value] pairs or a
-            // plain object).
+            // plain object), or `unavailable: reason` when the host cannot
+            // resolve the link (nothing is sent; fatal as `link_unavailable`).
             if let Some(s) = v.as_string() {
                 return Ok(PreparedRequest {
                     url: s,
                     ..Default::default()
                 });
+            }
+            if let Some(reason) = get(&v, "unavailable").and_then(|r| r.as_string()) {
+                return Err(Box::new(bridge::LinkUnavailable(reason)) as BoxError);
             }
             let mut prep = PreparedRequest {
                 url: get(&v, "url").and_then(|u| u.as_string()).unwrap_or(url),
@@ -207,7 +211,7 @@ impl BridgeHost for WebHost {
     }
 
     async fn intercept(&self, url: String, kind: RequestKind) -> Result<PreparedRequest, BoxError> {
-        self.intercept_js(url, kind).await.map_err(|e| e.into())
+        self.intercept_js(url, kind).await
     }
 
     async fn resolve_key(&self, kid: [u8; 16]) -> Result<[u8; 16], BoxError> {
@@ -321,7 +325,7 @@ pub struct RustPlayer {
 impl RustPlayer {
     /// Build the player on `canvas` and start `manifest_url`.
     ///
-    /// `host`: `{ onEvent(json), resolveKey?(kidHex) → keyHex, intercept?(url, kind) → {url?, headers?} }`.
+    /// `host`: `{ onEvent(json), resolveKey?(kidHex) → keyHex, intercept?(url, kind) → {url?, headers?} | {unavailable: reason} }`.
     /// `options`: `{ startPositionMs?, startFraction?, autoSelectSubtitle?,
     /// preferredAudioLanguage?, preferredSubtitleLanguage?, clearKeys?: {kidHex: keyHex},
     /// wrappedLicence?: { url, secret, secretId? } (keys fetched wrapped, unwrapped into

@@ -45,6 +45,16 @@ pub struct Tracks {
     pub text: Vec<TextAdaptation>,
 }
 
+/// `e` as a `Send` error for the prepare fan-out: a failed request keeps its
+/// [`RequestError`](crate::net::RequestError) (and so its kind), anything
+/// else becomes its message.
+fn sendable(e: Box<dyn Error>) -> crate::net::BoxError {
+    match e.downcast::<crate::net::RequestError>() {
+        Ok(r) => r,
+        Err(e) => e.to_string().into(),
+    }
+}
+
 impl Tracks {
     pub async fn new(
         base_url: String,
@@ -190,9 +200,7 @@ impl Tracks {
                 let index_dl = index_segment
                     .download(http, RequestKind::InitSegment)
                     .await
-                    .map_err(|e| -> Box<dyn Error> {
-                        format!("video sidx download: {}", e).into()
-                    })?;
+                    .map_err(|e| -> Box<dyn Error> { crate::net::with_context("video sidx download", e.as_ref()) })?;
                 let mut index_slice = &index_dl.data[..];
                 let sidx = parse_sidx(&mut index_slice)?;
                 segments =
@@ -336,9 +344,7 @@ impl Tracks {
                 let index_dl = index_segment
                     .download(http, RequestKind::InitSegment)
                     .await
-                    .map_err(|e| -> Box<dyn Error> {
-                        format!("audio sidx download: {}", e).into()
-                    })?;
+                    .map_err(|e| -> Box<dyn Error> { crate::net::with_context("audio sidx download", e.as_ref()) })?;
                 let mut index_slice = &index_dl.data[..];
                 let sidx = parse_sidx(&mut index_slice)?;
                 segments =
@@ -474,9 +480,9 @@ impl Tracks {
         let adaptation_block = slice_adaptation_set(raw_mpd, adaptation.id);
 
         // Concurrent (order-preserving) — see PREPARE_REP_CONCURRENCY.
-        // Errors cross the fan-out as String (Box<dyn Error> isn't Send and
-        // buffered() queues outputs, which would make prepare()'s future
-        // !Send); converted back at the edge.
+        // Errors cross the fan-out as `BoxError` (Box<dyn Error> isn't Send
+        // and buffered() queues outputs, which would make prepare()'s future
+        // !Send); see `sendable`.
         let rep_futs: Vec<_> = adaptation
             .representations
             .iter()
@@ -484,14 +490,14 @@ impl Tracks {
                 let fut = Self::parse_video_representation(
                     base_url, representation, adaptation_block, http,
                 );
-                async move { fut.await.map_err(|e| e.to_string()) }
+                async move { fut.await.map_err(sendable) }
             })
             .collect();
         let video_representations: Vec<VideoRepresentation> = stream::iter(rep_futs)
         .buffered(PREPARE_REP_CONCURRENCY)
         .try_collect()
         .await
-        .map_err(|e| -> Box<dyn Error> { e.into() })?;
+        .map_err(|e| -> Box<dyn Error> { e })?;
 
         // Flatten serde's `Vec<Property>` to plain role-value strings.
         let roles = adaptation
@@ -549,14 +555,14 @@ impl Tracks {
                 let fut = Self::parse_audio_representation(
                     base_url, representation, adaptation_block, http,
                 );
-                async move { fut.await.map_err(|e| e.to_string()) }
+                async move { fut.await.map_err(sendable) }
             })
             .collect();
         let audio_representations: Vec<AudioRepresentation> = stream::iter(rep_futs)
         .buffered(PREPARE_REP_CONCURRENCY)
         .try_collect()
         .await
-        .map_err(|e| -> Box<dyn Error> { e.into() })?;
+        .map_err(|e| -> Box<dyn Error> { e })?;
 
         let roles = adaptation
             .roles
@@ -669,13 +675,13 @@ impl Tracks {
                 fonts: fonts.clone(),
             })
         };
-            async move { fut.await.map_err(|e| e.to_string()) }
+            async move { fut.await.map_err(sendable) }
         }).collect();
         let text_representations: Vec<TextRepresentation> = stream::iter(text_futs)
         .buffered(PREPARE_REP_CONCURRENCY)
         .try_collect()
         .await
-        .map_err(|e| -> Box<dyn Error> { e.into() })?;
+        .map_err(|e| -> Box<dyn Error> { e })?;
 
         let lang = adaptation.lang.clone().unwrap_or_default();
         let roles = adaptation
@@ -727,21 +733,21 @@ impl Tracks {
             .into_iter()
             .map(|adaptation| {
                 let fut = Self::parse_video_adaptation(base, adaptation, raw_mpd, http);
-                async move { fut.await.map_err(|e| e.to_string()) }
+                async move { fut.await.map_err(sendable) }
             })
             .collect();
         let audio_futs: Vec<_> = audio_sets
             .into_iter()
             .map(|adaptation| {
                 let fut = Self::parse_audio_adaptation(base, adaptation, raw_mpd, http);
-                async move { fut.await.map_err(|e| e.to_string()) }
+                async move { fut.await.map_err(sendable) }
             })
             .collect();
         let text_futs: Vec<_> = text_sets
             .into_iter()
             .map(|adaptation| {
                 let fut = Self::parse_text_adaptation(base, adaptation, raw_mpd, http);
-                async move { fut.await.map_err(|e| e.to_string()) }
+                async move { fut.await.map_err(sendable) }
             })
             .collect();
         let (video_pairs, audio_adaptations, text_adaptations) = tokio::try_join!(
@@ -755,7 +761,7 @@ impl Tracks {
                 .buffered(PREPARE_ADAPTATION_CONCURRENCY)
                 .try_collect::<Vec<_>>(),
         )
-        .map_err(|e| -> Box<dyn Error> { e.into() })?;
+        .map_err(|e| -> Box<dyn Error> { e })?;
 
         let video_adaptations = merge_switchable_adaptations(video_pairs);
 

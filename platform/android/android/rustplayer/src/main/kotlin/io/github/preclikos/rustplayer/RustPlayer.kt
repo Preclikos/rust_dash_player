@@ -57,7 +57,8 @@ class RustPlayer(private val context: Context) {
         fun onEnded() {}
         /**
          * Fatal: playback cannot continue. [kind] is stable for branching
-         * (`network`, `http_<status>`, `interceptor`, `license_resolver`,
+         * (`network`, `http_<status>`, `interceptor`, `link_unavailable`
+         * (the provider threw [LinkUnavailableException]), `license_resolver`,
          * `manifest_parse`, `decoder`, `audio_output`, `gpu_unsupported`,
          * `other`); [detail] is for logs, not for the viewer.
          *

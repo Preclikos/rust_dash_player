@@ -3,6 +3,27 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
+## 0.3.15
+
+### All platforms
+
+- **Errors say what failed.** `manifest_parse` now means the MPD itself:
+  a manifest or segment-index download that fails in `open_url` /
+  `prepare` reports what failed it (`network`, `http_<status>`,
+  `interceptor`, `link_unavailable`). A pipeline that gives up mid-play
+  because downloads failed reports that kind instead of `decoder`.
+- **New error kind `link_unavailable`.** An interceptor that cannot resolve
+  a link returns `LinkUnavailable(reason)`: nothing is sent, nothing is
+  retried by the HTTP client, and a fatal stop carries the host's reason.
+  Android: throw `LinkUnavailableException` from `onRequest`; iOS: throw
+  `RustLinkUnavailable` from `intercept`; web: return
+  `{ unavailable: reason }` from `intercept`.
+- **Android: an exception from `onRequest` no longer sends the original
+  URL.** The request fails as `interceptor`; before, the unrewritten URL
+  went out (to the app's own API, with whatever it carried).
+- Request errors are typed (`RequestError` with its `PlayerErrorKind`)
+  instead of being read back from the message text.
+
 ## 0.3.14
 
 ### All platforms

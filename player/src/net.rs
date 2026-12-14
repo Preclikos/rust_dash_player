@@ -26,6 +26,72 @@ use reqwest::{header::RANGE, Client, Method, StatusCode};
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
 
+use crate::events::PlayerErrorKind;
+
+/// A request that failed, with what failed it: the network
+/// ([`Network`](PlayerErrorKind::Network)), the server
+/// ([`Http`](PlayerErrorKind::Http)), the host's interceptor
+/// ([`Interceptor`](PlayerErrorKind::Interceptor)), or a link the host could
+/// not resolve ([`LinkUnavailable`](PlayerErrorKind::LinkUnavailable)).
+/// Every error [`HttpClient`] returns is one; [`request_error_kind`] reads
+/// the kind back, and [`with_context`] adds a prefix without losing it.
+#[derive(Debug, Clone)]
+pub struct RequestError {
+    pub kind: PlayerErrorKind,
+    pub detail: String,
+}
+
+impl RequestError {
+    pub fn new(kind: PlayerErrorKind, detail: impl Into<String>) -> Self {
+        Self { kind, detail: detail.into() }
+    }
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl Error for RequestError {}
+
+/// What a [`RequestInterceptor`] returns as its error when it cannot turn
+/// the URL into one to fetch: a link service that is down or refuses, an
+/// expired title. The request is not sent and not retried, and the host
+/// sees [`PlayerErrorKind::LinkUnavailable`] with the reason, not a network
+/// error about some placeholder URL.
+#[derive(Debug, Clone)]
+pub struct LinkUnavailable(pub String);
+
+impl std::fmt::Display for LinkUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "link unavailable: {}", self.0)
+    }
+}
+
+impl Error for LinkUnavailable {}
+
+/// The kind of a failed request (`None` for an error that did not come from
+/// [`HttpClient`]).
+pub fn request_error_kind(e: &(dyn Error + 'static)) -> Option<PlayerErrorKind> {
+    e.downcast_ref::<RequestError>().map(|r| r.kind)
+}
+
+/// `e` with `context` in front of its message. A [`RequestError`] keeps its
+/// kind; anything else becomes a plain message.
+pub fn with_context(context: impl std::fmt::Display, e: &(dyn Error + 'static)) -> BoxError {
+    reworded(e, format!("{context}: {e}"))
+}
+
+/// An error that says `detail` instead of `e`'s message, of `e`'s kind when
+/// `e` is a [`RequestError`].
+pub fn reworded(e: &(dyn Error + 'static), detail: String) -> BoxError {
+    match request_error_kind(e) {
+        Some(kind) => Box::new(RequestError::new(kind, detail)),
+        None => detail.into(),
+    }
+}
+
 /// Tag attached to every outgoing request so interceptors can branch on
 /// purpose (e.g. add bearer only to manifest, rewrite only to segments).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,8 +127,10 @@ pub struct PreparedRequest {
 #[async_trait]
 pub trait RequestInterceptor: Send + Sync + 'static {
     /// Called once per outgoing request, BEFORE it is sent. Returning
-    /// `Err` aborts the request — the original caller sees an
-    /// `Error{kind: Interceptor, ...}`.
+    /// `Err` aborts the request without sending or retrying it: a
+    /// [`LinkUnavailable`] error reaches the host as
+    /// `Error { kind: LinkUnavailable, .. }`, any other error as
+    /// `Error { kind: Interceptor, .. }`.
     async fn intercept(
         &self,
         url: String,
@@ -320,7 +388,7 @@ impl HttpClient {
     ) -> Result<String, BoxError> {
         let bytes = self.dispatch(url, kind, None, None, None).await?;
         String::from_utf8(bytes.to_vec())
-            .map_err(|e| -> BoxError { format!("response not utf-8: {}", e).into() })
+            .map_err(|e| -> BoxError { Box::new(RequestError::new(PlayerErrorKind::Other, format!("response not utf-8: {e}"))) })
     }
 
     pub async fn post(
@@ -354,8 +422,13 @@ impl HttpClient {
         let timeout = **self.callback_timeout.load();
         let prep = match crate::rt::timeout(timeout, interceptor.intercept(url, kind)).await {
             Ok(Ok(p)) => p,
-            Ok(Err(e)) => return Err(format!("interceptor: {}", e).into()),
-            Err(_) => return Err(format!("interceptor timeout ({}ms)", timeout.as_millis()).into()),
+            Ok(Err(e)) => return Err(Box::new(interceptor_error(e.as_ref()))),
+            Err(_) => {
+                return Err(Box::new(RequestError::new(
+                    PlayerErrorKind::Interceptor,
+                    format!("interceptor timeout ({}ms)", timeout.as_millis()),
+                )))
+            }
         };
 
         let policy = **self.retry.load();
@@ -380,7 +453,7 @@ impl HttpClient {
             }
         }
 
-        Err(last_err.unwrap_or_else(|| "exhausted retries".into()))
+        Err(last_err.unwrap_or_else(|| Box::new(RequestError::new(PlayerErrorKind::Network, "exhausted retries"))))
     }
 
     async fn send_one(
@@ -430,30 +503,36 @@ impl HttpClient {
                                 if status != reqwest::StatusCode::PARTIAL_CONTENT
                                     && b.len() as u64 != want =>
                             {
-                                Attempt::Fatal(
+                                Attempt::Fatal(Box::new(RequestError::new(
+                                    PlayerErrorKind::Other,
                                     format!(
                                         "http {} ignored Range: got {} bytes, asked for {}",
                                         status.as_u16(),
                                         b.len(),
                                         want
-                                    )
-                                    .into(),
-                                )
+                                    ),
+                                )))
                             }
                             _ => Attempt::Ok(b),
                         },
-                        Err(e) => Attempt::Retry(format!("body read: {}", e).into()),
+                        Err(e) => Attempt::Retry(network_error(format!("body read: {e}"))),
                     }
-                } else if is_retryable_status(status) {
-                    Attempt::Retry(format!("http {}", status.as_u16()).into())
                 } else {
-                    Attempt::Fatal(format!("http {}", status.as_u16()).into())
+                    let refused = Box::new(RequestError::new(
+                        PlayerErrorKind::Http { status: status.as_u16() },
+                        format!("http {}", status.as_u16()),
+                    ));
+                    if is_retryable_status(status) {
+                        Attempt::Retry(refused)
+                    } else {
+                        Attempt::Fatal(refused)
+                    }
                 }
             }
             Err(e) => {
                 // reqwest::Error covers DNS, TCP, TLS, timeout — all
                 // transient by definition.
-                Attempt::Retry(format!("{}", e).into())
+                Attempt::Retry(network_error(e.to_string()))
             }
         }
     }
@@ -501,6 +580,19 @@ async fn read_counting(mut resp: reqwest::Response, received: &AtomicU64) -> req
         received.store(body.len() as u64, Ordering::Relaxed);
     }
     Ok(body.freeze())
+}
+
+fn network_error(detail: String) -> BoxError {
+    Box::new(RequestError::new(PlayerErrorKind::Network, detail))
+}
+
+/// The interceptor's error `e` as the request's: [`LinkUnavailable`] says
+/// the link could not be resolved, anything else is the interceptor failing.
+fn interceptor_error(e: &(dyn Error + Send + Sync + 'static)) -> RequestError {
+    match e.downcast_ref::<LinkUnavailable>() {
+        Some(l) => RequestError::new(PlayerErrorKind::LinkUnavailable, l.to_string()),
+        None => RequestError::new(PlayerErrorKind::Interceptor, format!("interceptor: {e}")),
+    }
 }
 
 /// Byte count of a closed `bytes=a-b` Range header (`None` for open or
