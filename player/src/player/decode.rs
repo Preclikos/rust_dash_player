@@ -121,9 +121,13 @@ pub(super) struct PreparedSegment {
 pub(super) type PrepareHandle =
     crate::rt::JoinHandle<Result<PreparedSegment, Box<dyn Error + Send + Sync>>>;
 
-/// Sample table of a prepared segment: `(offset, size, composition pts,
+/// Sample table of a prepared segment: `(offset, size, presentation time,
 /// timescale)` for every sample of its first — and, in a DASH media segment,
 /// only — track.
+///
+/// The presentation time is the composition time minus the track's edit-list
+/// offset ([`edit_list_offset`]), so every track lands on the timeline the
+/// `sidx` and the other tracks use.
 ///
 /// Three call sites built this identically and a fourth built a subset of it;
 /// one place to get the "no track" and parse errors right is worth more than
@@ -137,6 +141,12 @@ pub(super) fn mp4_sample_table(
         .tracks()
         .first_key_value()
         .ok_or_else(|| -> Box<dyn Error + Send + Sync> { "no track".into() })?;
+    let edit = track
+        .trak(&mp4)
+        .edts
+        .as_ref()
+        .and_then(|e| e.elst.as_ref())
+        .map_or(0, |elst| edit_list_offset(elst.version, elst.entries.iter().map(|e| e.media_time)));
     Ok(track
         .samples
         .iter()
@@ -144,11 +154,39 @@ pub(super) fn mp4_sample_table(
             (
                 s.offset as usize,
                 s.size as usize,
-                s.decode_timestamp + signed_composition_offset(s.composition_timestamp - s.decode_timestamp),
+                s.decode_timestamp + signed_composition_offset(s.composition_timestamp - s.decode_timestamp)
+                    - edit,
                 s.timescale,
             )
         })
         .collect())
+}
+
+/// How far the track's media time runs ahead of its presentation time, in
+/// media timescale ticks: the `media_time` of the first non-empty edit.
+///
+/// Packagers (Shaka Packager, CMAF in general) put a single such edit in the
+/// init segment in two cases: video whose first sample has pts > dts (B-frame
+/// reordering; tfdt is biased by the edit so the presented frames start at
+/// `media_time`), and audio with encoder priming (the leading samples are
+/// meant to be skipped). Ignoring it shows every sample of the track late by
+/// the edit — for 24 fps HEVC with two B-frames that is 83 ms of video
+/// behind audio.
+///
+/// Empty edits (a presentation delay, `media_time` = −1) carry no media
+/// offset and are skipped; only the first media edit counts, as for every
+/// fragmented track the rest of the list cannot describe fragments that do
+/// not exist yet.
+///
+/// `media_times` are the entries' `media_time` fields as an `elst` box of
+/// `version` stores them (a version-0 −1 reads as `u32::MAX`).
+fn edit_list_offset(version: u8, media_times: impl IntoIterator<Item = u64>) -> i64 {
+    let empty = if version == 1 { u64::MAX } else { u32::MAX as u64 };
+    media_times
+        .into_iter()
+        .find(|&t| t != empty)
+        .and_then(|t| i64::try_from(t).ok())
+        .unwrap_or(0)
 }
 
 /// The sample's composition offset (pts − dts), read as the signed 32-bit
@@ -857,6 +895,109 @@ pub(super) async fn audio_decoder_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(body);
+        b
+    }
+
+    fn full_box(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut b = (((version as u32) << 24) | flags).to_be_bytes().to_vec();
+        b.extend_from_slice(body);
+        mp4_box(kind, &b)
+    }
+
+    /// An init segment plus one media segment of a 24000-timescale video
+    /// track, laid out the way Shaka Packager writes B-frame content: tfdt 0,
+    /// composition offsets that put the first presented frame at 2002, and
+    /// (when `edit` is set) an edit list with `media_time` 2002 that brings
+    /// it back to 0. Samples (dts, cts offset): (0, 2002), (1001, 5005),
+    /// (2002, 2002).
+    fn packaged_segment(edit: Option<u32>) -> Vec<u8> {
+        let cat = |parts: &[Vec<u8>]| parts.concat();
+        let zeros = |n: usize| vec![0u8; n];
+        let u32s = |v: &[u32]| v.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>();
+        let matrix = u32s(&[0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000]);
+
+        let ftyp = mp4_box(b"ftyp", b"iso6\0\0\0\0iso6");
+        let mvhd = full_box(
+            b"mvhd",
+            0,
+            0,
+            &cat(&[u32s(&[0, 0, 1000, 0, 0x10000]), vec![1, 0], zeros(10), matrix.clone(), zeros(24), u32s(&[2])]),
+        );
+        let tkhd = full_box(
+            b"tkhd",
+            0,
+            3,
+            &cat(&[u32s(&[0, 0, 1, 0, 0]), zeros(8), zeros(8), matrix, u32s(&[0, 0])]),
+        );
+        let edts = edit.map(|t| mp4_box(b"edts", &full_box(b"elst", 0, 0, &u32s(&[1, 0, t, 0x10000]))));
+        let mdhd = full_box(b"mdhd", 0, 0, &cat(&[u32s(&[0, 0, 24000, 0]), vec![0x55, 0xc4, 0, 0]]));
+        let hdlr = full_box(b"hdlr", 0, 0, &cat(&[u32s(&[0]), b"vide".to_vec(), zeros(12), vec![0]]));
+        let stbl = mp4_box(
+            b"stbl",
+            &cat(&[
+                full_box(b"stsd", 0, 0, &u32s(&[0])),
+                full_box(b"stts", 0, 0, &u32s(&[0])),
+                full_box(b"stsc", 0, 0, &u32s(&[0])),
+                full_box(b"stsz", 0, 0, &u32s(&[0, 0])),
+                full_box(b"stco", 0, 0, &u32s(&[0])),
+            ]),
+        );
+        let dinf = mp4_box(b"dinf", &full_box(b"dref", 0, 0, &cat(&[u32s(&[1]), full_box(b"url ", 0, 1, &[])])));
+        let minf = mp4_box(b"minf", &cat(&[full_box(b"vmhd", 0, 1, &zeros(8)), dinf, stbl]));
+        let mdia = mp4_box(b"mdia", &cat(&[mdhd, hdlr, minf]));
+        let trak = mp4_box(b"trak", &cat(&[tkhd, edts.unwrap_or_default(), mdia]));
+        let mvex = mp4_box(b"mvex", &full_box(b"trex", 0, 0, &u32s(&[1, 1, 0, 0, 0])));
+        let moov = mp4_box(b"moov", &cat(&[mvhd, trak, mvex]));
+
+        let samples: [(u32, u32); 3] = [(1001, 2002), (1001, 5005), (1001, 2002)];
+        let payload = [0xAAu8; 4];
+        let trun_len = 8 + 4 + 4 + 4 + samples.len() * 12;
+        let moof_len = 8 + 16 + 8 + (8 + 8) + (8 + 12) + trun_len;
+        let mut runs = u32s(&[samples.len() as u32, (moof_len + 8) as u32]);
+        for (dur, cts) in samples {
+            runs.extend(u32s(&[dur, payload.len() as u32, cts]));
+        }
+        let traf = mp4_box(
+            b"traf",
+            &cat(&[
+                full_box(b"tfhd", 0, 0x02_0000, &u32s(&[1])),
+                full_box(b"tfdt", 1, 0, &0u64.to_be_bytes()),
+                full_box(b"trun", 0, 0x000b01, &runs),
+            ]),
+        );
+        let moof = mp4_box(b"moof", &cat(&[full_box(b"mfhd", 0, 0, &u32s(&[1])), traf]));
+        assert_eq!(moof.len(), moof_len);
+        let mdat = mp4_box(b"mdat", &payload.repeat(samples.len()));
+        cat(&[ftyp, moov, moof, mdat])
+    }
+
+    fn presentation_times(data: &[u8]) -> Vec<i64> {
+        mp4_sample_table(data).unwrap().into_iter().map(|(_, _, pts, _)| pts).collect()
+    }
+
+    #[test]
+    fn the_edit_list_puts_the_first_presented_frame_at_zero() {
+        assert_eq!(presentation_times(&packaged_segment(Some(2002))), vec![0, 4004, 2002]);
+    }
+
+    #[test]
+    fn without_an_edit_list_the_composition_time_stands() {
+        assert_eq!(presentation_times(&packaged_segment(None)), vec![2002, 6006, 4004]);
+    }
+
+    #[test]
+    fn the_first_media_edit_counts_and_empty_edits_are_skipped() {
+        assert_eq!(edit_list_offset(0, []), 0);
+        assert_eq!(edit_list_offset(0, [1024]), 1024);
+        assert_eq!(edit_list_offset(0, [u32::MAX as u64, 256]), 256);
+        assert_eq!(edit_list_offset(1, [u64::MAX, 2002]), 2002);
+        assert_eq!(edit_list_offset(0, [u32::MAX as u64]), 0);
+    }
 
     #[test]
     fn composition_offset_wrapped_by_unsigned_read_is_negative() {

@@ -3,6 +3,18 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
+## 0.3.16
+
+### All platforms
+
+- **Edit lists are applied.** A track's edit list (the single `elst` edit
+  packagers such as Shaka Packager write into the init segment) is now
+  subtracted from its sample times. Packaged B-frame video no longer shows
+  late by its reorder delay (83 ms for 24 fps HEVC with two B-frames) and
+  encoder priming at the start of AAC / E-AC-3 tracks is skipped, so audio
+  and picture line up — previously audio led the picture by 70–80 ms on such
+  content.
+
 ## 0.3.15
 
 ### All platforms
