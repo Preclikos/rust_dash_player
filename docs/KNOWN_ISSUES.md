@@ -114,6 +114,14 @@ renderer forced off, not on a Mali-450 device.
   and has not been re-tested. Where: `player/src/player/mod.rs` (passthrough
   engage), `decoders/mediacodec_audio.rs`. Next: force the sink to fail on a
   device and play an EC-3-only stream.
+- **Windows passthrough has not been heard on a receiver.** The IEC 61937 bursts
+  are byte-identical to FFmpeg's `spdif` muxer for an Atmos track, but no HDMI
+  receiver was at hand. Next: `cargo test -p player --lib passthrough_probe --
+  --ignored --nocapture` with the receiver as the default device (which formats
+  it takes, the clock), then play an Atmos track and check the receiver's display
+  and lip-sync (its decoding delay is not known to the player).
+- **Silent access units before Atmos carry no Atmos.** A receiver may switch from
+  5.1 to Atmos when the real audio begins; not heard yet.
 - **Audible output on a real AVR** was inferred from a moving playback head,
   not confirmed by listening, in the original verification. Next: confirm by
   ear on a receiver when one is at hand.

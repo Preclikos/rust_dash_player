@@ -2,6 +2,8 @@
 //! decode half, and the per-track `*_play` tasks that join them.
 
 use super::*;
+#[cfg(any(target_os = "android", target_os = "windows"))]
+use crate::renderers::audio::bitstream::{silent_au, AuAction, AuAligner, BitstreamFormat};
 
 // ---------------------------------------------------------------------------
 // Download + decode pipeline builders (renderer-agnostic)
@@ -765,14 +767,17 @@ fn audio_buffer_gauge(stats: &Arc<StatsState>) -> SegmentDoneCallback {
 /// Audio passthrough feed: download + decrypt the audio segments, slice the
 /// compressed access units out of the mp4 samples and write them straight to
 /// the bitstream sink (no decode, no PCM channel). Mirrors `audio_play`'s
-/// download path; the decoder + `audio_sync_loop` are bypassed. Pre-target AUs
-/// are dropped so audio begins at the seek target, matching video's
-/// frame-accurate discard, so A/V line up under the passthrough clock.
-#[cfg(target_os = "android")]
+/// download path; the decoder + `audio_sync_loop` are bypassed. Audio begins
+/// at `target_us` (absolute), matching video's frame-accurate discard, so A/V
+/// line up under the passthrough clock: AUs before it are dropped, and audio
+/// that starts later is preceded by silent AUs (see `AuAligner`).
+#[cfg(any(target_os = "android", target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn audio_passthrough_play(
     audio_representation: AudioRepresentation,
     start_index: usize,
     sink: Arc<dyn crate::renderers::AudioPassthrough>,
+    format: BitstreamFormat,
     audio_ready: Arc<Notify>,
     stop: Arc<Notify>,
     stop_flag: Arc<AtomicBool>,
@@ -780,7 +785,7 @@ pub(super) async fn audio_passthrough_play(
     http: Arc<HttpClient>,
     stats: Arc<StatsState>,
     segments_in_flight: usize,
-    discard_below_us: i64,
+    target_us: i64,
     pipeline_live: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let (download_tx, download_rx) = mpsc::channel::<DataSegment>(segments_in_flight);
@@ -812,11 +817,12 @@ pub(super) async fn audio_passthrough_play(
     let feed = crate::rt::spawn(audio_passthrough_task(
         download_rx,
         sink,
+        format,
         init_data,
         audio_ready,
         track_crypto,
         stop_flag,
-        discard_below_us,
+        target_us,
         pipeline_live,
     ));
     let (dl_res, feed_res) = join!(download, feed);
@@ -831,17 +837,21 @@ pub(super) async fn audio_passthrough_play(
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn audio_passthrough_task(
     mut receiver: Receiver<DataSegment>,
     sink: Arc<dyn crate::renderers::AudioPassthrough>,
+    format: BitstreamFormat,
     init_data: Vec<u8>,
     audio_ready: Arc<Notify>,
     track_crypto: Option<TrackCrypto>,
     stop_flag: Arc<AtomicBool>,
-    discard_below_us: i64,
+    target_us: i64,
     pipeline_live: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut aligner = AuAligner::new(target_us, format.sample_rate);
+    let silent = silent_au(&format);
     let mut first_au_written = false;
     let mut au_count = 0u64;
     let mut base_pts_ms: i64 = 0;
@@ -863,124 +873,149 @@ pub(super) async fn audio_passthrough_task(
                 continue;
             }
             let pts_us = if ts_scale > 0 { ts * 1_000_000 / ts_scale as i64 } else { 0 };
-            // Frame-accurate seek: drop AUs before the target.
-            if pts_us < discard_below_us {
-                continue;
+            // Frame-accurate start: drop AUs before the target, and put
+            // silence where the stream has none to play (audio starting after
+            // the video, a lost AU). The sink counts AUs, so without it
+            // everything after would play early by that gap.
+            let silent_before = match aligner.plan(pts_us) {
+                AuAction::Drop => continue,
+                AuAction::Write { silent_before } => silent_before,
+            };
+            if silent_before > 0 {
+                let gap_ms = silent_before as i64 * aligner.au_us() / 1000;
+                if silent.is_some() {
+                    log::info!("[audio-pt] {gap_ms}ms of silence before au={}ms", pts_us / 1000);
+                } else {
+                    log::warn!(
+                        "[audio-pt] no silent {} frame at {} Hz; audio plays {gap_ms}ms early from au={}ms",
+                        format.codec.label(), format.sample_rate, pts_us / 1000
+                    );
+                }
             }
-            let au_ms = pts_us / 1000;
-            if !first_au_written {
-                // Start audio only once video is live (pipeline_live), so the
-                // two begin together. Otherwise the feed plays the first AU
-                // immediately while video is still ~1-2s from its first frame,
-                // and audio runs that far ahead for the whole pipeline.
-                while !pipeline_live.load(Ordering::Relaxed) {
+            let mut units: Vec<(i64, &[u8])> = silent
+                .map(|au| {
+                    (1..=silent_before as i64)
+                        .rev()
+                        .map(|n| (pts_us - n * aligner.au_us(), au))
+                        .collect()
+                })
+                .unwrap_or_default();
+            units.push((pts_us, &data_vec[offset..offset + size]));
+            for (unit_us, au) in units {
+                let au_ms = unit_us / 1000;
+                if !first_au_written {
+                    // Start audio only once video is live (pipeline_live), so the
+                    // two begin together. Otherwise the feed plays the first AU
+                    // immediately while video is still ~1-2s from its first frame,
+                    // and audio runs that far ahead for the whole pipeline.
+                    while !pipeline_live.load(Ordering::Relaxed) {
+                        if stop_flag.load(Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        crate::rt::sleep(Duration::from_millis(5)).await;
+                    }
+                    base_pts_ms = au_ms;
+                }
+                // Two-phase feed. PRIME: an E-AC-3 *direct* AudioTrack does not
+                // begin output — `getTimestamp` stays false / `played_ms` reads 0 —
+                // until enough compressed data is buffered to cross its start
+                // threshold (empirically well over the old 200 ms window; ~1–2 s of
+                // media on the Google TV Streamer + HDMI AVR). So until the playback
+                // head first moves we DON'T gate on it: we just keep writing, and
+                // `AudioTrack.write` (blocking, STREAM mode) back-pressures on the
+                // track's own buffer once it fills. Gating on the head before it has
+                // started is the deadlock we hit: 200 ms never reached the threshold
+                // → head never moved → feed waited forever → the video clock (which
+                // reads `played_ms`) froze and the decoder back-pressured to ~1 fps.
+                //
+                // STEADY: keep writing too. The blocking `write` on the track's own
+                // buffer (256 KiB ≈ 2.7 s) is the back-pressure, exactly as
+                // ExoPlayer's DefaultAudioSink keeps a direct track's buffer full.
+                // Pacing writes to the playback head instead (the old AHEAD_MS =
+                // 750 ms rule) deadlocked every long pause: a direct track that was
+                // paused for more than a few seconds does not resume output on
+                // `play()` until its buffer is back above the start threshold, the
+                // head therefore stood, the head-paced feed wrote nothing more, and
+                // the output stayed dead for good (Streamer: consumed head flat for
+                // the rest of the title after an 8 s starvation hold; the watchdog
+                // then rebuilt into the same trap). The clock reads the presented
+                // position, so the extra buffering costs nothing for lip-sync, and
+                // a seek/switch discards the buffer with the track anyway.
+                // Upper bound on PRIME (NOT while paused — see below). Catches the
+                // runaway: a stale duplicate feed left over from a pipeline rebuild
+                // whose sink never becomes the active output, so its head stays 0
+                // and its write() never blocks → it buffers forever (write_ahead →
+                // minutes, the observed leak after an audio-track switch). Generous
+                // because a *live* but slowly-locking output (an HDMI AVR waking
+                // from standby) also shows head 0 with non-blocking writes for a
+                // while — seen >10 s on a cold soundbar — and abandoning a live
+                // pipeline strands it with no recovery. 30 s clears realistic AVR
+                // wake yet still bounds a dead sink to seconds, not minutes.
+                const PRIME_MAX_AHEAD_MS: i64 = 30_000;
+                // While paused before the head starts, buffer only this far then
+                // idle: a paused/not-yet-started track's write() does NOT block, so
+                // without a cap the feed would run the buffer away (and a head still
+                // at 0 *because we're paused* would trip the dead-sink abandon
+                // below). This is enough to cross the start threshold so resume
+                // plays immediately.
+                const PRIME_PAUSED_TARGET_MS: i64 = 3_000;
+                loop {
                     if stop_flag.load(Ordering::Relaxed) {
                         return Ok(());
                     }
-                    crate::rt::sleep(Duration::from_millis(5)).await;
-                }
-                base_pts_ms = au_ms;
-            }
-            // Two-phase feed. PRIME: an E-AC-3 *direct* AudioTrack does not
-            // begin output — `getTimestamp` stays false / `played_ms` reads 0 —
-            // until enough compressed data is buffered to cross its start
-            // threshold (empirically well over the old 200 ms window; ~1–2 s of
-            // media on the Google TV Streamer + HDMI AVR). So until the playback
-            // head first moves we DON'T gate on it: we just keep writing, and
-            // `AudioTrack.write` (blocking, STREAM mode) back-pressures on the
-            // track's own buffer once it fills. Gating on the head before it has
-            // started is the deadlock we hit: 200 ms never reached the threshold
-            // → head never moved → feed waited forever → the video clock (which
-            // reads `played_ms`) froze and the decoder back-pressured to ~1 fps.
-            //
-            // STEADY: keep writing too. The blocking `write` on the track's own
-            // buffer (256 KiB ≈ 2.7 s) is the back-pressure, exactly as
-            // ExoPlayer's DefaultAudioSink keeps a direct track's buffer full.
-            // Pacing writes to the playback head instead (the old AHEAD_MS =
-            // 750 ms rule) deadlocked every long pause: a direct track that was
-            // paused for more than a few seconds does not resume output on
-            // `play()` until its buffer is back above the start threshold, the
-            // head therefore stood, the head-paced feed wrote nothing more, and
-            // the output stayed dead for good (Streamer: consumed head flat for
-            // the rest of the title after an 8 s starvation hold; the watchdog
-            // then rebuilt into the same trap). The clock reads the presented
-            // position, so the extra buffering costs nothing for lip-sync, and
-            // a seek/switch discards the buffer with the track anyway.
-            // Upper bound on PRIME (NOT while paused — see below). Catches the
-            // runaway: a stale duplicate feed left over from a pipeline rebuild
-            // whose sink never becomes the active output, so its head stays 0
-            // and its write() never blocks → it buffers forever (write_ahead →
-            // minutes, the observed leak after an audio-track switch). Generous
-            // because a *live* but slowly-locking output (an HDMI AVR waking
-            // from standby) also shows head 0 with non-blocking writes for a
-            // while — seen >10 s on a cold soundbar — and abandoning a live
-            // pipeline strands it with no recovery. 30 s clears realistic AVR
-            // wake yet still bounds a dead sink to seconds, not minutes.
-            const PRIME_MAX_AHEAD_MS: i64 = 30_000;
-            // While paused before the head starts, buffer only this far then
-            // idle: a paused/not-yet-started track's write() does NOT block, so
-            // without a cap the feed would run the buffer away (and a head still
-            // at 0 *because we're paused* would trip the dead-sink abandon
-            // below). This is enough to cross the start threshold so resume
-            // plays immediately.
-            const PRIME_PAUSED_TARGET_MS: i64 = 3_000;
-            loop {
-                if stop_flag.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                let played = sink.played_ms().unwrap_or(0) as i64;
-                // Prime phase: head not started yet → write now (write() blocks
-                // on the full track buffer for backpressure; the buffer is sized
-                // above the start threshold so we can reach it without blocking).
-                if played == 0 {
-                    // Paused before the head started: head reads 0 because we're
-                    // paused, not because the sink is dead. Buffer a little for a
-                    // prompt resume, then wait — do NOT abandon.
-                    if sink.is_paused() {
-                        if au_ms - base_pts_ms >= PRIME_PAUSED_TARGET_MS {
-                            crate::rt::sleep(Duration::from_millis(20)).await;
-                            continue;
+                    let played = sink.played_ms().unwrap_or(0) as i64;
+                    // Prime phase: head not started yet → write now (write() blocks
+                    // on the full track buffer for backpressure; the buffer is sized
+                    // above the start threshold so we can reach it without blocking).
+                    if played == 0 {
+                        // Paused before the head started: head reads 0 because we're
+                        // paused, not because the sink is dead. Buffer a little for a
+                        // prompt resume, then wait — do NOT abandon.
+                        if sink.is_paused() {
+                            if au_ms - base_pts_ms >= PRIME_PAUSED_TARGET_MS {
+                                crate::rt::sleep(Duration::from_millis(20)).await;
+                                continue;
+                            }
+                            break;
+                        }
+                        if au_ms - base_pts_ms > PRIME_MAX_AHEAD_MS {
+                            log::warn!(
+                                "[audio-pt] playback head never started after {}ms buffered — \
+                                 abandoning passthrough feed (stale pipeline or unsupported output)",
+                                au_ms - base_pts_ms
+                            );
+                            return Ok(());
                         }
                         break;
                     }
-                    if au_ms - base_pts_ms > PRIME_MAX_AHEAD_MS {
-                        log::warn!(
-                            "[audio-pt] playback head never started after {}ms buffered — \
-                             abandoning passthrough feed (stale pipeline or unsupported output)",
-                            au_ms - base_pts_ms
-                        );
-                        return Ok(());
+                    // Steady phase: the head has moved at least once. While the
+                    // sink is paused (user pause, starvation hold) hold the AU
+                    // here — the track takes nothing meanwhile. Otherwise write,
+                    // blocking on a full buffer. A dead output is the audio
+                    // watchdog's job (audio_watchdog.rs).
+                    if sink.is_paused() {
+                        crate::rt::sleep(Duration::from_millis(20)).await;
+                        continue;
                     }
                     break;
                 }
-                // Steady phase: the head has moved at least once. While the
-                // sink is paused (user pause, starvation hold) hold the AU
-                // here — the track takes nothing meanwhile. Otherwise write,
-                // blocking on a full buffer. A dead output is the audio
-                // watchdog's job (audio_watchdog.rs).
-                if sink.is_paused() {
-                    crate::rt::sleep(Duration::from_millis(20)).await;
-                    continue;
+                // `block_in_place`: hand this worker's other tasks (the video decode
+                // pipeline!) to a sibling worker while the JNI write runs.
+                crate::rt::block_in_place(|| sink.write(au, &stop_flag));
+                au_count += 1;
+                if !first_au_written {
+                    log::debug!("[audio-pt] first AU written (au_ms={}), play() armed", au_ms);
+                    audio_ready.notify_one();
+                    first_au_written = true;
                 }
-                break;
-            }
-            // `block_in_place`: hand this worker's other tasks (the video decode
-            // pipeline!) to a sibling worker while the JNI write runs.
-            let au = &data_vec[offset..offset + size];
-            crate::rt::block_in_place(|| sink.write(au));
-            au_count += 1;
-            if !first_au_written {
-                log::debug!("[audio-pt] first AU written (au_ms={}), play() armed", au_ms);
-                audio_ready.notify_one();
-                first_au_written = true;
-            }
-            if au_count % 48 == 0 {
-                let head = base_pts_ms + sink.played_ms().unwrap_or(0) as i64;
-                let consumed = base_pts_ms + sink.consumed_ms().unwrap_or(0) as i64;
-                log::info!(
-                    "[audio-pt] au={}ms head={}ms consumed={}ms write_ahead={}ms",
-                    au_ms, head, consumed, au_ms - head
-                );
+                if au_count % 48 == 0 {
+                    let head = base_pts_ms + sink.played_ms().unwrap_or(0) as i64;
+                    let consumed = base_pts_ms + sink.consumed_ms().unwrap_or(0) as i64;
+                    log::info!(
+                        "[audio-pt] au={}ms head={}ms consumed={}ms write_ahead={}ms",
+                        au_ms, head, consumed, au_ms - head
+                    );
+                }
             }
         }
     }

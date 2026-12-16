@@ -33,6 +33,8 @@ use super::{AudioRendererCommand, QUEUE_CHUNKS};
 #[cfg(target_os = "windows")]
 #[path = "audio_wasapi.rs"]
 mod wasapi;
+#[cfg(target_os = "windows")]
+use super::audio_passthrough_wasapi::OutputHold;
 use crate::av_sync::{AudioChunk, ChunkCursor, FlushState};
 
 /// iOS only: the OS-authoritative output sample rate, read from
@@ -105,6 +107,10 @@ const STREAM_DEAD_MS: u64 = 1_000;
 /// Retry period while no stream can be opened (device gone, server down).
 const STREAM_RETRY: Duration = Duration::from_secs(1);
 
+/// How often the output thread looks whether a bitstream sink wants the device
+/// (Windows): what a passthrough start waits at most.
+const HOLD_POLL: Duration = Duration::from_millis(50);
+
 /// State the output callback shares with the thread that owns the stream,
 /// kept across stream rebuilds so the queue and the clock carry on.
 struct OutputShared {
@@ -119,6 +125,9 @@ struct OutputShared {
     failed: AtomicBool,
     /// Backend / device / last switch, for the debug HUD.
     status: Arc<Mutex<super::OutputStatus>>,
+    /// A bitstream sink wants the device for itself.
+    #[cfg(target_os = "windows")]
+    hold: Arc<OutputHold>,
 }
 
 impl OutputShared {
@@ -278,6 +287,7 @@ fn start_audio(
     // Windows spatial sound: run the 7.1 WASAPI writer instead of cpal.
     #[cfg_attr(not(target_os = "windows"), allow(unused_variables))] spatial: bool,
     #[cfg(target_os = "windows")] spatial_enabled: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")] hold: Arc<OutputHold>,
     output_status: Arc<Mutex<super::OutputStatus>>,
     volume: Arc<AtomicU32>,
     stop: Arc<Notify>,
@@ -299,6 +309,8 @@ fn start_audio(
         last_callback_ms: AtomicU64::new(0),
         failed: AtomicBool::new(false),
         status: output_status,
+        #[cfg(target_os = "windows")]
+        hold,
     });
     // The decoders mix to exactly `out_channels` (AudioSink::channels()), so
     // the callback copies 1:1 whatever the device layout — stereo, mono, 5.1.
@@ -338,7 +350,21 @@ fn start_audio(
     let mut dead_reason: Option<String> = None;
     let mut failures = 0u32;
     while !stopped.load(Ordering::Relaxed) {
+        // A bitstream sink owns the device (exclusive mode): stay off it. The
+        // PCM path is paused meanwhile, so its clock loses nothing.
+        #[cfg(target_os = "windows")]
+        if shared.hold.held() {
+            stream = None;
+            dead_reason = None;
+            shared.hold.set_closed();
+            std::thread::park_timeout(HOLD_POLL);
+            continue;
+        }
         if stream.is_none() {
+            #[cfg(target_os = "windows")]
+            if !shared.hold.may_open() {
+                continue;
+            }
             let opened: Result<cpal::Stream, Box<dyn std::error::Error>> = device
                 .take()
                 .or_else(|| cpal::default_host().default_output_device())
@@ -374,7 +400,7 @@ fn start_audio(
                 }
             }
         }
-        std::thread::park_timeout(Duration::from_millis(250));
+        std::thread::park_timeout(if cfg!(target_os = "windows") { HOLD_POLL } else { Duration::from_millis(250) });
 
         #[cfg(not(target_os = "ios"))]
         {
@@ -473,6 +499,7 @@ pub(super) fn start_thread(
     samples_consumed: Arc<AtomicU64>,
     output_latency_ms: Arc<AtomicU64>,
     #[cfg(target_os = "windows")] spatial_enabled: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")] hold: Arc<OutputHold>,
     output_status: Arc<Mutex<super::OutputStatus>>,
 ) -> (Sender<AudioChunk>, u32, u16) {
     let (sample_sender, sample_receiver) = mpsc::channel::<AudioChunk>(QUEUE_CHUNKS);
@@ -569,6 +596,8 @@ pub(super) fn start_thread(
                 spatial,
                 #[cfg(target_os = "windows")]
                 spatial_enabled,
+                #[cfg(target_os = "windows")]
+                hold,
                 output_status,
                 volume,
                 stop_cpal,

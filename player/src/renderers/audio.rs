@@ -28,8 +28,11 @@ mod audio_cpal;
 // contract as the cpal backend, so `AudioRenderer` is otherwise unchanged.
 #[cfg(target_arch = "wasm32")]
 mod audio_web;
+pub mod bitstream;
 #[cfg(target_os = "android")]
 pub mod audio_passthrough;
+#[cfg(target_os = "windows")]
+mod audio_passthrough_wasapi;
 #[cfg(target_os = "android")]
 mod audio_track_pcm;
 
@@ -109,6 +112,10 @@ pub struct AudioRenderer {
     /// by the WASAPI writer (default on).
     #[cfg(target_os = "windows")]
     spatial_enabled: Arc<AtomicBool>,
+    /// Windows only: takes the device from the shared-mode PCM stream while a
+    /// bitstream sink holds it exclusively.
+    #[cfg(target_os = "windows")]
+    output_hold: Arc<audio_passthrough_wasapi::OutputHold>,
     #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
     output_status: Arc<std::sync::Mutex<OutputStatus>>,
 }
@@ -175,6 +182,8 @@ impl AudioRenderer {
 
         #[cfg(target_os = "windows")]
         let spatial_enabled = Arc::new(AtomicBool::new(true));
+        #[cfg(target_os = "windows")]
+        let output_hold = Arc::new(audio_passthrough_wasapi::OutputHold::new());
         #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
         let output_status = Arc::new(std::sync::Mutex::new(OutputStatus::default()));
         #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
@@ -188,6 +197,8 @@ impl AudioRenderer {
             output_latency_ms.clone(),
             #[cfg(target_os = "windows")]
             spatial_enabled.clone(),
+            #[cfg(target_os = "windows")]
+            output_hold.clone(),
             output_status.clone(),
         );
         #[cfg(target_arch = "wasm32")]
@@ -241,6 +252,8 @@ impl AudioRenderer {
             output_running,
             #[cfg(target_os = "windows")]
             spatial_enabled,
+            #[cfg(target_os = "windows")]
+            output_hold,
             #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
             output_status,
         }
@@ -576,6 +589,35 @@ impl super::AudioSink for AudioRenderer {
         let engaging = pt.is_some();
         *self.passthrough.lock().unwrap() = pt;
         self.paused_flag.store(engaging, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "android")]
+    fn open_passthrough(&self, format: bitstream::BitstreamFormat) -> Option<Arc<dyn super::AudioPassthrough>> {
+        use audio_passthrough as pt;
+        use bitstream::BitstreamCodec;
+        let (rate, channels) = (format.sample_rate, format.channels);
+        let (enc, atmos) = match format.codec {
+            BitstreamCodec::Ac3 => (pt::ENCODING_AC3, false),
+            BitstreamCodec::Eac3 { atmos } => (pt::ENCODING_E_AC3, atmos),
+        };
+        // Atmos (E-AC-3 JOC): open the track as JOC where the route says it
+        // takes it, so MS12 sinks keep the objects instead of handling it as
+        // 5.1 E-AC-3. The bitstream is the same either way; any failure falls
+        // back to the plain E-AC-3 track.
+        let joc = atmos && pt::direct_playback_supported(pt::ENCODING_E_AC3_JOC, rate, channels);
+        if atmos {
+            log::info!("[audio] Atmos (E-AC-3 JOC) track, direct JOC output supported: {joc}");
+        }
+        joc.then(|| pt::AudioTrackSink::new(pt::ENCODING_E_AC3_JOC, rate, channels))
+            .flatten()
+            .or_else(|| pt::AudioTrackSink::new(enc, rate, channels))
+            .map(|s| Arc::new(s) as Arc<dyn super::AudioPassthrough>)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn open_passthrough(&self, format: bitstream::BitstreamFormat) -> Option<Arc<dyn super::AudioPassthrough>> {
+        audio_passthrough_wasapi::WasapiBitstreamSink::open(format, self.output_hold.acquire())
+            .map(|s| Arc::new(s) as Arc<dyn super::AudioPassthrough>)
     }
 
     fn stop(&self) -> impl std::future::Future<Output = ()> + Send + '_ {

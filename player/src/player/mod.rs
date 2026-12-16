@@ -51,6 +51,9 @@ use crate::decoders::{
     HwVideoDecoder, VideoCodec, VideoColorInfo, VideoDecoderParams,
 };
 use crate::parsers::mp4::aac_sampling_frequency_index_to_u32;
+use crate::renderers::audio::bitstream::BitstreamCodec;
+#[cfg(any(target_os = "android", target_os = "windows"))]
+use crate::renderers::audio::bitstream::BitstreamFormat;
 use pollster::FutureExt;
 use re_mp4::Mp4;
 
@@ -1915,6 +1918,11 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
     /// selected; otherwise it transparently falls back to PCM decode. Takes
     /// effect at the next `play()`. NB: E-AC-3 needs HDMI — optical (S/PDIF)
     /// carries only AC-3/DTS core.
+    ///
+    /// Android and Windows. On Windows the output is WASAPI in exclusive mode:
+    /// while such a track plays, no other application is heard on the device
+    /// and the volume is the receiver's. Dolby Atmos (E-AC-3 JOC) goes out as
+    /// Atmos on both.
     pub fn set_audio_passthrough(&self, enabled: bool) {
         self.audio_passthrough
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
@@ -3020,38 +3028,21 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                 // (None on unsupported → PCM). When engaged, feed raw AUs to
                 // the bitstream sink and let av_sync's audio_sync_loop no-op
                 // (its sample channel is dropped → recv None → returns).
-                let want_passthrough = audio_passthrough.load(Ordering::Relaxed)
-                    && matches!(audio_representation.codecs.as_str(), "ec-3" | "ac-3");
+                let want_passthrough = audio_passthrough
+                    .load(Ordering::Relaxed)
+                    .then(|| {
+                        BitstreamCodec::from_codecs(&audio_representation.codecs, audio_representation.atmos)
+                    })
+                    .flatten();
                 let audio;
-                #[cfg(target_os = "android")]
+                #[cfg(any(target_os = "android", target_os = "windows"))]
                 {
-                    let pt_sink: Option<Arc<dyn crate::renderers::AudioPassthrough>> =
-                        if want_passthrough {
-                            use crate::renderers::audio::audio_passthrough as pt;
-                            let rate = audio_representation.audio_sampling_rate;
-                            let channels = audio_representation.channels.unwrap_or(6) as u16;
-                            let enc = if audio_representation.codecs == "ac-3" {
-                                pt::ENCODING_AC3
-                            } else {
-                                pt::ENCODING_E_AC3
-                            };
-                            // Atmos (E-AC-3 JOC): open the track as JOC where the
-                            // route says it takes it, so MS12 sinks keep the
-                            // objects instead of handling it as 5.1 E-AC-3. The
-                            // bitstream is the same either way; any failure falls
-                            // back to the plain E-AC-3 track.
-                            let joc = audio_representation.atmos
-                                && pt::direct_playback_supported(pt::ENCODING_E_AC3_JOC, rate, channels);
-                            if audio_representation.atmos {
-                                log::info!("[audio] Atmos (E-AC-3 JOC) track, direct JOC output supported: {joc}");
-                            }
-                            joc.then(|| pt::AudioTrackSink::new(pt::ENCODING_E_AC3_JOC, rate, channels))
-                                .flatten()
-                                .or_else(|| pt::AudioTrackSink::new(enc, rate, channels))
-                                .map(|s| Arc::new(s) as Arc<dyn crate::renderers::AudioPassthrough>)
-                        } else {
-                            None
-                        };
+                    let pt_format = want_passthrough.map(|codec| BitstreamFormat {
+                        codec,
+                        sample_rate: audio_representation.audio_sampling_rate,
+                        channels: audio_representation.channels.unwrap_or(6) as u16,
+                    });
+                    let pt_sink = pt_format.and_then(|format| audio_sink.open_passthrough(format));
                     audio_sink.set_passthrough(pt_sink.clone());
                     // Re-apply the user's current pause intent onto the freshly
                     // installed sink. A pause()/resume() that landed during the
@@ -3065,7 +3056,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                     if pt_sink.is_some() {
                         audio_sink.set_paused(paused.load(Ordering::Relaxed));
                     }
-                    audio = if let Some(sink) = pt_sink {
+                    audio = if let (Some(sink), Some(format)) = (pt_sink, pt_format) {
                         drop(sample_sender);
                         log::info!("[audio] passthrough engaged ({})", audio_representation.codecs);
                         stats.debug.log("audio", format!("passthrough engaged ({})", audio_representation.codecs));
@@ -3073,6 +3064,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                             audio_representation,
                             audio_start_index,
                             sink,
+                            format,
                             audio_ready.clone(),
                             stop.clone(),
                             stop_flag.clone(),
@@ -3080,7 +3072,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                             Arc::clone(&http),
                             Arc::clone(&stats),
                             seg_in_flight,
-                            discard_below_us,
+                            abs_offset.as_micros() as i64,
                             Arc::clone(&pipeline_live),
                         ))
                     } else {
@@ -3101,7 +3093,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                         ))
                     };
                 }
-                #[cfg(not(target_os = "android"))]
+                #[cfg(not(any(target_os = "android", target_os = "windows")))]
                 {
                     let _ = want_passthrough;
                     audio = crate::rt::spawn(audio_play(

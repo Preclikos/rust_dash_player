@@ -351,7 +351,7 @@ pub(crate) fn apply_default_tracks(
         video_repr.hdr10, video_repr.dolby_vision
     );
 
-    // Audio passthrough opt-in (Android, bitstream to HDMI/AVR). Same dual
+    // Audio passthrough opt-in (Android and Windows, bitstream to HDMI/AVR). Same dual
     // mechanism as direct.txt / video_pref.txt: an env var on desktop, or a
     // one-line `audio_passthrough.txt` (== "1") in the app's external files
     // dir on Android. When on, we force an `ec-3` track and tell the player

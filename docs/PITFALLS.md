@@ -191,6 +191,19 @@ arrived first.
   paused or while an AVR relocks; extrapolating from it ran the clock ahead and
   poisoned the learned latency. Interpolate only from a fresh timestamp
   (`AudioTrackSink::played_ms`, `renderers/audio/audio_passthrough.rs`).
+- **Compressed audio cannot be padded with PCM silence.** The sink counts
+  access units, so its position is right only if the first one is the one at the
+  target and none is missing. `AuAligner` (`renderers/audio/bitstream.rs`)
+  drops early AUs and asks for silent ones (`player/assets/audio`) where the
+  stream has a gap. Copied E-AC-3 Atmos is what brings late-starting audio here:
+  re-encoded tracks are padded when they are made.
+- **`AudioPassthrough::write` must watch the pipeline's stop flag.** The feed
+  holds the sink, so a write blocked on the full buffer of a paused track never
+  sees the sink's own teardown, and the play loop joins the feed.
+- **Windows: exclusive mode needs the shared stream gone.** The PCM output
+  thread closes its stream while a bitstream sink exists (`OutputHold` in
+  `renderers/audio/audio_passthrough_wasapi.rs`) and reopens it after the sink's
+  render thread has ended. Silence on the link goes between bursts only.
 - **Only one compressed track may own the HDMI output.** The play loop calls
   `set_passthrough(None)` after the previous generation joined and before it
   builds a new sink; a live PCM stream next to the bitstream also broke it

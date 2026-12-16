@@ -123,6 +123,17 @@ pub(super) fn run(shared: &OutputShared, rate: u32, stopped: &AtomicBool, enable
     // by the clock, lost with the stream).
     let mut gap_from: Option<(u64, u64, String)> = None;
     while !stopped.load(Ordering::Relaxed) {
+        // A bitstream sink owns the device (exclusive mode): stay off it. The
+        // PCM path is paused meanwhile, so there is no gap to make up for.
+        if shared.hold.held() {
+            gap_from = None;
+            shared.hold.set_closed();
+            std::thread::park_timeout(super::HOLD_POLL);
+            continue;
+        }
+        if !shared.hold.may_open() {
+            continue;
+        }
         let spatial = enabled.load(Ordering::Relaxed);
         // SAFETY: COM is initialised on this thread by `_com`, which outlives the stream.
         match unsafe { Stream::open(rate, spatial) } {
@@ -168,6 +179,7 @@ pub(super) fn run(shared: &OutputShared, rate: u32, stopped: &AtomicBool, enable
                 // interfaces and event handle until it is dropped after this call.
                 let why = match unsafe { stream.pump(shared, rate, stopped, enabled) } {
                     Ok(Exit::Stopped) => break,
+                    Ok(Exit::Held) => continue,
                     Ok(Exit::ModeChanged) => {
                         let why = if enabled.load(Ordering::Relaxed) { "host switched spatial on" } else { "host switched spatial off" };
                         log::info!("[audio] {why} — rebuilding the WASAPI stream");
@@ -215,6 +227,8 @@ unsafe fn friendly_name(dev: &IMMDevice, id: &str) -> String {
 
 enum Exit {
     Stopped,
+    /// A bitstream sink wants the device.
+    Held,
     DefaultChanged,
     ModeChanged,
 }
@@ -348,6 +362,9 @@ impl Stream {
         loop {
             if stopped.load(Ordering::Relaxed) {
                 return Ok(Exit::Stopped);
+            }
+            if shared.hold.held() {
+                return Ok(Exit::Held);
             }
             if enabled.load(Ordering::Relaxed) != self.spatial {
                 self.drain(rate);

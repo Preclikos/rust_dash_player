@@ -3,6 +3,28 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
+## 0.3.17
+
+### Windows
+
+- **Audio passthrough.** `set_audio_passthrough(true)` now works on Windows
+  too: E-AC-3 (Dolby Atmos included) and AC-3 go untouched to an HDMI receiver
+  over WASAPI in exclusive mode. While such a track plays, other applications
+  are silent on that device and the volume is the receiver's. A device that
+  does not take the format gets decoded PCM as before. Default off.
+
+### Android, Windows
+
+- **Passthrough audio that starts after the video is in sync.** The output
+  counts from its first access unit, so a track starting 0.5 s after the
+  picture played 0.5 s early until the next seek. The gap is now filled with
+  silent access units, at the start and where the stream lost one. Starts and
+  seeks begin at the access unit nearest to the target (within 16 ms, before
+  up to 32 ms or, at a segment boundary, up to a segment).
+- **No hang when stopping a paused passthrough.** Writing to the full buffer of
+  a paused output never returned, and the teardown waited for it (tracks above
+  ~700 kb/s paused before the sound started).
+
 ## 0.3.16
 
 ### All platforms

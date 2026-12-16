@@ -319,7 +319,7 @@ impl AudioTrackSink {
     /// Write one compressed access unit (blocking — back-pressures the feed to
     /// the receiver's consumption rate, which is what makes the playback head a
     /// usable clock).
-    pub fn write(&self, au: &[u8]) {
+    pub fn write(&self, au: &[u8], abort: &std::sync::atomic::AtomicBool) {
         // `AudioTrack.write` blocks on a full buffer only while the track is
         // PLAYING; on a paused (or not yet started) track it returns after
         // copying what fits — possibly 0 bytes — and the rest of the AU is
@@ -327,11 +327,15 @@ impl AudioTrackSink {
         // seconds of E-AC-3 during a starvation hold (the feed saw 40 s of
         // "write ahead" in 5 s while the track had taken none of it), so this
         // loops until every byte is accepted, idling while the track takes
-        // nothing, and gives up only when the sink is being torn down.
+        // nothing, and gives up only when the sink or the pipeline is being
+        // torn down (`abort`; the feed holds the sink, so waiting for the
+        // sink's own teardown alone would wait forever).
         let vm = android_vm();
         let mut offset = 0usize;
         while offset < au.len() {
-            if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+            if self.stopped.load(std::sync::atomic::Ordering::Acquire)
+                || abort.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 return;
             }
             let written = vm
@@ -584,8 +588,8 @@ impl AudioTrackSink {
 }
 
 impl crate::renderers::AudioPassthrough for AudioTrackSink {
-    fn write(&self, au: &[u8]) {
-        AudioTrackSink::write(self, au)
+    fn write(&self, au: &[u8], abort: &std::sync::atomic::AtomicBool) {
+        AudioTrackSink::write(self, au, abort)
     }
     fn debug_output(&self) -> String {
         use std::sync::atomic::Ordering::Relaxed;

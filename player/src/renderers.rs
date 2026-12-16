@@ -116,7 +116,9 @@ pub trait VideoSink: Send + Sync + 'static {
 pub trait AudioPassthrough: Send + Sync {
     /// Write one compressed access unit (blocking — back-pressures the feed to
     /// the receiver's consumption rate, which makes the playback head a clock).
-    fn write(&self, au: &[u8]);
+    /// Gives up once `abort` is set: a full buffer of a paused output never
+    /// drains, and the pipeline teardown waits for the feed.
+    fn write(&self, au: &[u8], abort: &std::sync::atomic::AtomicBool);
     /// Presented position in media ms (the passthrough clock source).
     fn played_ms(&self) -> Option<u64>;
     /// Consumed position in media ms — what the output has taken from the
@@ -232,6 +234,17 @@ pub trait AudioSink: Send + Sync + 'static {
     /// delegate to the passthrough, so `MediaClock` paces to the AVR's real
     /// output. Default: ignored (sinks without passthrough support).
     fn set_passthrough(&self, _pt: Option<std::sync::Arc<dyn AudioPassthrough>>) {}
+
+    /// Open a passthrough output for `format` on the current device, to be
+    /// installed with [`set_passthrough`](Self::set_passthrough). `None` = this
+    /// platform or device cannot take it; the track is decoded to PCM instead.
+    /// Default: no passthrough.
+    fn open_passthrough(
+        &self,
+        _format: audio::bitstream::BitstreamFormat,
+    ) -> Option<std::sync::Arc<dyn AudioPassthrough>> {
+        None
+    }
 
     /// True while a passthrough output is engaged. The clock rebase differs:
     /// a passthrough sink's `played_ms` is already 0-based from THIS pipeline's
