@@ -30,6 +30,7 @@ pub(super) struct MseSubs {
     drawn: Mutex<Option<(f64, f64, f64, f64)>>,
     /// Last slow rasterization, µs (debug HUD / test report).
     pub(super) last_bake_ms: AtomicU64,
+    _live: super::engine::census::Live,
 }
 
 // SAFETY: wasm32 without atomics has one thread; the JS handles are only
@@ -58,6 +59,7 @@ impl MseSubs {
             safe_bottom_px: AtomicU32::new(0),
             drawn: Mutex::new(None),
             last_bake_ms: AtomicU64::new(0),
+            _live: super::engine::census::Live::new(&super::engine::census::OVERLAYS),
         })
     }
 

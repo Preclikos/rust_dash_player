@@ -12,7 +12,7 @@
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::UnsafeCell;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 use dlmalloc::{Allocator, Dlmalloc};
 
@@ -21,6 +21,18 @@ const MIN_GROW: usize = 4 * 1024 * 1024;
 
 /// `memory.grow` calls so far (diagnostics: `memoryStats()`).
 pub static GROWS: AtomicU32 = AtomicU32::new(0);
+/// Bytes currently allocated (requested sizes) — what is live, as opposed
+/// to the memory size, which never shrinks.
+pub static LIVE: AtomicUsize = AtomicUsize::new(0);
+/// High-water mark of `LIVE`.
+pub static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+fn note_alloc(n: usize) {
+    let live = LIVE.fetch_add(n, Ordering::Relaxed) + n;
+    if live > PEAK.load(Ordering::Relaxed) {
+        PEAK.store(live, Ordering::Relaxed);
+    }
+}
 
 struct ChunkedGrow;
 
@@ -75,18 +87,32 @@ static ALLOC: Global = Global(UnsafeCell::new(Dlmalloc::new_with_allocator(Chunk
 unsafe impl GlobalAlloc for Global {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: single-threaded; GlobalAlloc's contract is forwarded.
-        unsafe { (*self.0.get()).malloc(layout.size(), layout.align()) }
+        let p = unsafe { (*self.0.get()).malloc(layout.size(), layout.align()) };
+        if !p.is_null() {
+            note_alloc(layout.size());
+        }
+        p
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         // SAFETY: as above.
-        unsafe { (*self.0.get()).calloc(layout.size(), layout.align()) }
+        let p = unsafe { (*self.0.get()).calloc(layout.size(), layout.align()) };
+        if !p.is_null() {
+            note_alloc(layout.size());
+        }
+        p
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
         // SAFETY: as above.
         unsafe { (*self.0.get()).free(ptr, layout.size(), layout.align()) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: as above.
-        unsafe { (*self.0.get()).realloc(ptr, layout.size(), layout.align(), new_size) }
+        let p = unsafe { (*self.0.get()).realloc(ptr, layout.size(), layout.align(), new_size) };
+        if !p.is_null() {
+            LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+            note_alloc(new_size);
+        }
+        p
     }
 }

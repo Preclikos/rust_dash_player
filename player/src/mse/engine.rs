@@ -49,6 +49,49 @@ use crate::tracks::Tracks;
 use crate::wrapped_licence::{base64url_encode, LicenceClient, WrappedLicenceResolver};
 use crate::{BufferConfig, BufferingReason, PlayerErrorKind, PlayerEvent, SubtitleStyle, TrackInfo, TrackKind};
 
+/// Live engine objects, for finding what a released player leaves behind
+/// (`census_json`, the test app's lifecycle scenario).
+pub(super) mod census {
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    pub static PLAYERS: AtomicIsize = AtomicIsize::new(0);
+    pub static OVERLAYS: AtomicIsize = AtomicIsize::new(0);
+    pub static FEEDERS: AtomicIsize = AtomicIsize::new(0);
+    pub static TICKERS: AtomicIsize = AtomicIsize::new(0);
+    pub static INITS: AtomicIsize = AtomicIsize::new(0);
+    pub static INIT_BYTES: AtomicIsize = AtomicIsize::new(0);
+    pub static MEDIA_SOURCES: AtomicIsize = AtomicIsize::new(0);
+
+    /// Counts one live `what` until dropped.
+    pub struct Live(&'static AtomicIsize, isize);
+    impl Live {
+        pub fn new(what: &'static AtomicIsize) -> Self {
+            Self::weighted(what, 1)
+        }
+        pub fn weighted(what: &'static AtomicIsize, n: isize) -> Self {
+            what.fetch_add(n, Ordering::Relaxed);
+            Live(what, n)
+        }
+    }
+    impl Drop for Live {
+        fn drop(&mut self) {
+            self.0.fetch_sub(self.1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn json() -> String {
+        let g = |a: &AtomicIsize| a.load(Ordering::Relaxed);
+        format!(
+            r#"{{"players":{},"overlays":{},"feeders":{},"tickers":{},"initSegments":{},"initBytes":{},"mediaSources":{}}}"#,
+            g(&PLAYERS), g(&OVERLAYS), g(&FEEDERS), g(&TICKERS), g(&INITS), g(&INIT_BYTES), g(&MEDIA_SOURCES)
+        )
+    }
+}
+
+/// Live engine objects as JSON (see [`census`]).
+pub fn census_json() -> String {
+    census::json()
+}
+
 /// Same up-switch budget as the bridge (`bridge::ABR_SAFETY_FACTOR`).
 const ABR_SAFETY_FACTOR: f32 = 1.43;
 
@@ -152,6 +195,7 @@ struct InitEntry {
     info: InitInfo,
     /// Engine-decrypt mode only.
     crypto: Option<TrackCrypto>,
+    _live: (census::Live, census::Live),
 }
 
 struct Selection {
@@ -174,6 +218,7 @@ struct Lane {
 }
 
 struct Media {
+    _live: census::Live,
     ms: MediaSource,
     url: String,
     video: Lane,
@@ -251,6 +296,7 @@ struct Inner {
     hidden_at: Cell<Option<f64>>,
     /// Bumped on every hide: a download that spanned one is no rate sample.
     suspend_epoch: Cell<u32>,
+    _live: census::Live,
 }
 
 /// The player handle the shell holds. Cheap to clone.
@@ -532,6 +578,7 @@ impl MsePlayer {
             suspended_ms: Cell::new(0.0),
             hidden_at: Cell::new(None),
             suspend_epoch: Cell::new(0),
+            _live: census::Live::new(&census::PLAYERS),
         });
         let p = MsePlayer(inner);
         p.stage("ctor_state");
@@ -923,7 +970,7 @@ impl MsePlayer {
             None => None,
         };
         let lane = |sb| Lane { sb, appended: VecDeque::new(), done: false, segment: 0 };
-        *i.media.borrow_mut() = Some(Media { ms, url, video: lane(vsb), audio: asb.map(lane) });
+        *i.media.borrow_mut() = Some(Media { _live: census::Live::new(&census::MEDIA_SOURCES), ms, url, video: lane(vsb), audio: asb.map(lane) });
         log::info!("[mse] MediaSource open ({vmime}, {amime:?}), starting at {position:.3}s (shift {:.1} ms)", shift * 1000.0);
         i.own_seek.set(Some(position + shift));
         i.video.set_current_time(position + shift);
@@ -1209,7 +1256,9 @@ impl MsePlayer {
             info.timescale,
             info.edit_media_time
         );
-        let e = Rc::new(InitEntry { raw, appended, info, crypto });
+        let bytes = (raw.len() + appended.len()) as isize;
+        let _live = (census::Live::new(&census::INITS), census::Live::weighted(&census::INIT_BYTES, bytes));
+        let e = Rc::new(InitEntry { raw, appended, info, crypto, _live });
         self.0.inits.borrow_mut().insert((kind, rep_id), Rc::clone(&e));
         Ok(e)
     }
@@ -1312,6 +1361,7 @@ impl MsePlayer {
     }
 
     async fn feed(&self, kind: Kind, g: u32, position: f64) -> Result<(), (PlayerErrorKind, String)> {
+        let _live = census::Live::new(&census::FEEDERS);
         let i = &self.0;
         let alive = || i.gen.get() == g && !i.shut.get();
         let origin = i.origin_secs.get();
@@ -1675,6 +1725,7 @@ impl MsePlayer {
     fn spawn_ticker(&self) {
         let weak = Rc::downgrade(&self.0);
         spawn_local(async move {
+            let _live = census::Live::new(&census::TICKERS);
             loop {
                 let Some(p) = weak.upgrade().map(MsePlayer) else { return };
                 if p.0.shut.get() {

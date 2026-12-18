@@ -456,7 +456,9 @@ impl TizenPlayer {
     }
 }
 
-/// `{grows, bytes}`: `memory.grow` calls so far and the memory size.
+/// `{grows, bytes, live, peak, census}`: `memory.grow` calls, the memory
+/// size (never shrinks), bytes allocated now and at most, and live engine
+/// objects (players, overlays, feeders, cached init segments, …).
 #[wasm_bindgen(js_name = memoryStats)]
 pub fn memory_stats() -> JsValue {
     let o = js_sys::Object::new();
@@ -464,6 +466,13 @@ pub fn memory_stats() -> JsValue {
     let bytes = (core::arch::wasm32::memory_size(0) * 65536) as f64;
     let _ = Reflect::set(&o, &"grows".into(), &grows.into());
     let _ = Reflect::set(&o, &"bytes".into(), &bytes.into());
+    let live = alloc::LIVE.load(std::sync::atomic::Ordering::Relaxed) as f64;
+    let peak = alloc::PEAK.load(std::sync::atomic::Ordering::Relaxed) as f64;
+    let _ = Reflect::set(&o, &"live".into(), &live.into());
+    let _ = Reflect::set(&o, &"peak".into(), &peak.into());
+    if let Ok(c) = js_sys::JSON::parse(&player::mse::census_json()) {
+        let _ = Reflect::set(&o, &"census".into(), &c);
+    }
     o.into()
 }
 

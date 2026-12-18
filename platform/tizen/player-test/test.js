@@ -646,6 +646,37 @@
       var m = mem.filter(function (x) { return x !== null; });
       if (m.length) { ctx.check(Math.min.apply(null, m) > 30, 'free memory fell to ' + Math.min.apply(null, m) + ' MB'); }
     } },
+    { id: 'lifecycle', name: 'Debug: create / play / release ×20 — memory + live-object census', debug: true, run: async function (ctx) {
+      var rows = [];
+      var mode = q.lcmode || 'play'; // play | create (no start) | manifest (release at tracks_ready)
+      for (var i = 0; i < 20; i++) {
+        var playing = null;
+        if (mode === 'create') {
+          release();
+          player = RustPlayerTizen.create(video, canvas, { onEvent: onEvent });
+        } else {
+          startPlayer(stream('auto'));
+          playing = await waitFor(isType(mode === 'manifest' ? 'tracks_ready' : 'playing'), 20000);
+        }
+        if (mode === 'play' && playing && i % 2 === 0 && tracks && tracks.text.length) {
+          player.selectSubtitle(tracks.text[0].adapt, tracks.text[0].repr);
+        }
+        if (mode === 'play') { await sleep(3000); }
+        release();
+        await sleep(1500);
+        var m = RustPlayerTizen.memoryStats();
+        rows.push({ cycle: i + 1, playing: !!playing, memMiB: +(m.bytes / 1048576).toFixed(1), liveMiB: +(m.live / 1048576).toFixed(2), peakMiB: +(m.peak / 1048576).toFixed(1), grows: m.grows, census: m.census });
+        log('lifecycle ' + JSON.stringify(rows[rows.length - 1]));
+      }
+      ctx.metric('cycles', rows);
+      var last = rows[rows.length - 1], second = rows[1];
+      var c = last.census || {};
+      var leftovers = Object.keys(c).filter(function (k) { return c[k] !== 0; });
+      ctx.metric('leftoverObjects', leftovers.map(function (k) { return k + '=' + c[k]; }));
+      ctx.metric('liveGrowthMiB', +(last.liveMiB - second.liveMiB).toFixed(2));
+      ctx.check(leftovers.length === 0, 'objects left after release: ' + leftovers.join(', '));
+      ctx.check(last.liveMiB - second.liveMiB < 1, 'live heap grew ' + (last.liveMiB - second.liveMiB).toFixed(2) + ' MiB over 18 cycles');
+    } },
     { id: 'visibility', name: 'Home → back (manual: press Home during playback, return)', manual: true, run: async function (ctx) {
       var seen = [];
       var h = function () { seen.push({ t: now(), hidden: document.hidden, pos: player ? Math.round(player.positionMs()) : null, paused: video.paused }); };
@@ -678,7 +709,7 @@
       scenarios: [],
       summary: { pass: 0, fail: 0, skip: 0 }
     };
-    var list = SCENARIOS.filter(function (s) { return ids ? ids.indexOf(s.id) >= 0 : !s.manual; });
+    var list = SCENARIOS.filter(function (s) { return ids ? ids.indexOf(s.id) >= 0 : !s.manual && !s.debug; });
     for (var i = 0; i < list.length; i++) {
       var s = list[i];
       runlog.textContent += '\u25b6 ' + s.name + ' \u2026 ';
@@ -757,7 +788,7 @@
     var html = '<h1>RustPlayer \u00b7 Tizen test</h1><div class="sub">' + esc((g.RP_BUNDLE_VERSION || '') + ' \u00b7 ' + ua.join(' ')) + '</div>';
     html += '<div class="sec">Automated</div>';
     menuItems.push({ act: function () { runScenarios(null); } });
-    html += item(0, 'Run all scenarios \u2192 report', SCENARIOS.filter(function (s) { return !s.manual; }).length + ' scenarios');
+    html += item(0, 'Run all scenarios \u2192 report', SCENARIOS.filter(function (s) { return !s.manual && !s.debug; }).length + ' scenarios');
     html += '<div class="sec">Streams</div>';
     streams().forEach(function (s) {
       html += item(menuItems.length, s.name, '');
@@ -765,7 +796,7 @@
     });
     html += '<div class="sec">Single scenario</div>';
     SCENARIOS.forEach(function (s) {
-      html += item(menuItems.length, s.name, s.manual ? 'manual' : '');
+      html += item(menuItems.length, s.name, s.manual ? 'manual' : s.debug ? 'debug' : '');
       menuItems.push({ act: function () { runScenarios([s.id]); } });
     });
     menu.innerHTML = html;

@@ -15,4 +15,4 @@ mod engine;
 #[cfg(target_arch = "wasm32")]
 mod subs;
 #[cfg(target_arch = "wasm32")]
-pub use engine::{MseEvent, MseOptions, MsePlayer};
+pub use engine::{census_json, MseEvent, MseOptions, MsePlayer};
