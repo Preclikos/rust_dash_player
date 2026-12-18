@@ -10,13 +10,14 @@
 #   selftest/                     toolchain self-test (own manifest.json)
 #   assets/                       ASS files from -AssDir + index.json
 #
-# Usage: ./build.ps1 [-Profile release|dev] [-AssDir <dir with .ass files>] [-OptLevel s|z|3]
+# Usage: ./build.ps1 [-Profile release|dev] [-AssDir <dir with .ass files>] [-OptLevel z|s|3]
 #
 # Samsung 2018/19 TVs run Chromium 56-63 on 32-bit ARM: MVP wasm only, no
 # BigInt, ES2017, and every MB of wasm costs about a second of compile time.
 #   * nightly + -Zbuild-std + target-cpu=mvp: std itself is rebuilt without
 #     sign-ext / bulk-memory / non-trapping-fptoint / reference-types;
-#   * size: LTO, one codegen unit, -OptLevel (default s), no debug info,
+#   * size: LTO, one codegen unit, -OptLevel (default z: compile time on the
+#     TV scales with code size; s is ~9 % more code), no debug info,
 #     then wasm-opt -Oz restricted to MVP features (the wasm-opt wasm-pack
 #     caches is enough: the input is MVP already) — set through
 #     CARGO_PROFILE_* for this build only, the workspace profiles stay as
@@ -32,7 +33,7 @@ param(
     [string]$Profile = 'release',
     [string]$AssDir = '',
     [ValidateSet('s', 'z', '3')]
-    [string]$OptLevel = 's'
+    [string]$OptLevel = 'z'
 )
 
 # Native tools log to stderr; Windows PowerShell 5.1 would turn that into a
