@@ -33,7 +33,9 @@ param(
     [string]$Profile = 'release',
     [string]$AssDir = '',
     [ValidateSet('s', 'z', '3')]
-    [string]$OptLevel = 'z'
+    [string]$OptLevel = 'z',
+    # Same pin as build.sh: rustc 1.102.0-nightly (781473635 2026-12-17).
+    [string]$Nightly = 'nightly-2026-12-18'
 )
 
 # Native tools log to stderr; Windows PowerShell 5.1 would turn that into a
@@ -47,8 +49,8 @@ Set-Location $here
 if (-not (Get-Command wasm-pack -ErrorAction SilentlyContinue)) {
     throw "wasm-pack not found. Install with: cargo install wasm-pack"
 }
-rustup toolchain install nightly --profile minimal --component rust-src 2>&1 | Out-Null
-rustup target add wasm32-unknown-unknown --toolchain nightly 2>&1 | Out-Null
+rustup toolchain install $Nightly --profile minimal --component rust-src 2>&1 | Out-Null
+rustup target add wasm32-unknown-unknown --toolchain $Nightly 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "rustup nightly / wasm32 target unavailable" }
 
 $wasmOpt = Get-ChildItem "$env:LOCALAPPDATA\.wasm-pack\wasm-opt-*\bin\wasm-opt.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -58,7 +60,7 @@ if ($wasmOpt) { $wasmOpt = $wasmOpt.FullName } else {
 }
 
 function Build-Wasm([string]$crateDir, [string]$outDir, [string]$outName) {
-    $env:RUSTUP_TOOLCHAIN = 'nightly'
+    $env:RUSTUP_TOOLCHAIN = $Nightly
     # Setting RUSTFLAGS replaces .cargo/config.toml's target rustflags: repeat the cfg.
     $env:RUSTFLAGS = '--cfg=web_sys_unstable_apis -C target-cpu=mvp'
     if ($Profile -eq 'release') {
