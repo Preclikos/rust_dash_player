@@ -796,7 +796,7 @@ mod sync;
 use sync::*;
 
 mod font_cache;
-mod text;
+pub(crate) mod text;
 use text::*;
 
 // ---------------------------------------------------------------------------
@@ -3509,7 +3509,7 @@ pub(crate) use clock::{clock_monotonic_ns, MediaClock};
 use decode::*;
 use pipeline::*;
 use supervisor::{video_supervisor, VideoDecoderFactory};
-mod net_io;
+pub(crate) mod net_io;
 use net_io::*;
 
 #[cfg(test)]

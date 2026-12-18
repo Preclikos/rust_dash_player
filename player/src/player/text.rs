@@ -10,7 +10,7 @@ use super::*;
 /// Why a subtitle track did not load; `text_play` returns it and the player
 /// reports it as [`PlayerEvent::SubtitleTrackFailed`].
 #[derive(Debug)]
-pub(super) struct SubtitleLoadError {
+pub(crate) struct SubtitleLoadError {
     pub kind: PlayerErrorKind,
     pub detail: String,
 }
@@ -106,7 +106,7 @@ pub(super) fn external_track(
 /// to share the player's per-pipeline stop signal, which every seek and
 /// audio switch fires: a seek during the single-file download, or any seek
 /// during CMAF streaming, ended the subtitles for good.
-pub(super) async fn text_play<V: VideoSink>(
+pub(crate) async fn text_play<V: VideoSink>(
     text_representation: crate::tracks::text::TextRepresentation,
     stop_epoch: Arc<AtomicU64>,
     http: Arc<HttpClient>,

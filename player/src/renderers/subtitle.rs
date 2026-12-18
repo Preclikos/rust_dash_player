@@ -1872,6 +1872,17 @@ impl SubtitleOverlay {
         inner.store_baked(job, rasterized, bake_ms);
     }
 
+    /// Rasterize the pending cue on the calling thread when this overlay has
+    /// no worker thread (wasm), for sinks that read [`active_bitmap`](Self::active_bitmap)
+    /// instead of calling `draw_into` (the MSE canvas overlay). A no-op where
+    /// the worker thread does it.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn rasterize_pending(&self, parent: &CueParent) {
+        if self.worker.is_none() {
+            self.rasterize_inline(parent.width(), parent.height(), parent.type_height());
+        }
+    }
+
     /// Render ASS frames through `target` from now on (see [`AssOffload`]).
     /// Fonts added so far are handed over first.
     pub fn set_ass_offload(&self, target: Arc<dyn AssOffload>) {

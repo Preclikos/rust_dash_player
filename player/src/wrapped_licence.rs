@@ -328,6 +328,14 @@ pub struct WrappedLicenceResolver {
 }
 
 impl WrappedLicenceResolver {
+    /// Fetch and unwrap the key for `kid` as raw bytes, on every target
+    /// (RustCrypto, no WebCrypto). For a browser CDM that must be handed the
+    /// key (EME ClearKey); the WebCodecs build keeps it non-extractable
+    /// through [`LicenseResolver::resolve_platform_key`] instead.
+    pub async fn resolve_raw(&self, kid: [u8; 16]) -> Result<[u8; 16], BoxError> {
+        native::resolve(self, kid).await
+    }
+
     pub fn new(url: String, client: LicenceClient, http: Arc<HttpClient>) -> Self {
         Self {
             url,
@@ -395,10 +403,10 @@ fn find_key<'a>(lic: &'a WrappedLicence, kid: &[u8; 16]) -> Result<&'a WrappedKe
 }
 
 // ---------------------------------------------------------------------------
-// Native: RustCrypto
+// RustCrypto: the native unwrap, and the browser's when the key must reach a
+// CDM as bytes (MSE + EME ClearKey, see `WrappedLicenceResolver::resolve_raw`)
 // ---------------------------------------------------------------------------
 
-#[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
     use aes_gcm::aead::{Aead, Payload};

@@ -313,7 +313,7 @@ pub(super) fn pipeline_error_kind(detail: &str, request: Option<PlayerErrorKind>
     }
 }
 
-pub(super) async fn setup_track_crypto(
+pub(crate) async fn setup_track_crypto(
     init_data: &[u8],
     decryptor: Option<Arc<dyn Decryptor>>,
     label: &str,
@@ -605,7 +605,7 @@ pub(super) fn decrypt_segment_in_place(
 /// block the main thread (audio callbacks, WebCodecs output, rendering) for
 /// ~170 ms at every segment boundary. Chunked, each slice is a few ms.
 #[cfg(target_arch = "wasm32")]
-pub(super) async fn decrypt_segment_in_place_cooperative(
+pub(crate) async fn decrypt_segment_in_place_cooperative(
     data_vec: &mut [u8],
     track_crypto: Option<&TrackCrypto>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {

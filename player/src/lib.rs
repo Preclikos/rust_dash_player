@@ -19,6 +19,8 @@ mod ffmpeg_log;
 mod hdr_tonemap;
 mod lipsync_probe;
 mod manifest;
+// Media Source Extensions output (browsers without WebCodecs: Tizen TVs).
+pub mod mse;
 mod net;
 #[cfg(not(target_arch = "wasm32"))]
 mod net_balance;

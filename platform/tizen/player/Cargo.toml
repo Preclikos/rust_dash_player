@@ -1,0 +1,33 @@
+[package]
+name = "bridge-tizen"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+# rustplayer_tizen.js + rustplayer_tizen_bg.wasm (wasm-bindgen --target no-modules),
+# wrapped by js/rustplayer-tizen.js into the global `RustPlayerTizen`.
+name = "rustplayer_tizen"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+# wasm-only, like platform/web: a no-op on native so `cargo check --workspace`
+# on the host still passes.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+player = { path = "../../../player" }
+bridge = { path = "../../../bridge" }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["HtmlVideoElement", "HtmlCanvasElement", "console", "Window", "Navigator"] }
+async-trait = "0.1"
+log = "0.4"
+console_log = "1"
+console_error_panic_hook = "0.1"
+hex = "0.4"
+
+# The build lowers to MVP wasm itself (nightly build-std, target-cpu=mvp);
+# wasm-pack's bundled wasm-opt would re-validate with post-MVP features on.
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
+[package.metadata.wasm-pack.profile.dev]
+wasm-opt = false

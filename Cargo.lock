@@ -436,6 +436,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-tizen"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bridge",
+ "console_error_panic_hook",
+ "console_log",
+ "hex",
+ "js-sys",
+ "log",
+ "player",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "bridge-web"
 version = "0.2.0"
 dependencies = [
