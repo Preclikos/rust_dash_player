@@ -6,7 +6,7 @@
 #   pkg/rustplayer_tizen{.js,_bg.wasm}, polyfills.js, rustplayer-tizen.js,
 #   test.*, demo.*, selftest/, assets/ (with --ass-dir)
 #
-# Usage: platform/tizen/player/build.sh [--dev] [--opt z|s|3] [--ass-dir DIR]
+# Usage: platform/tizen/player/build.sh [--dev] [--opt z|s|3] [--ass-dir DIR] [--audio-asset-dir DIR]
 #
 # Requirements: bash, curl, tar, sha256sum, node (>= 18), rustup. Everything
 # else is pinned below and fetched once into $RP_TOOL_CACHE
@@ -24,11 +24,13 @@ set -euo pipefail
 PROFILE=release
 OPT=z
 ASS_DIR=""
+AUDIO_ASSET_DIR=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dev) PROFILE=dev ;;
     --opt) OPT="$2"; shift ;;
     --ass-dir) ASS_DIR="$2"; shift ;;
+    --audio-asset-dir) AUDIO_ASSET_DIR="$2"; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
@@ -144,6 +146,11 @@ done
 if [ -n "$ASS_DIR" ]; then
   mkdir -p "$DIST/assets"
   cp "$ASS_DIR"/*.ass "$DIST/assets/"
+fi
+
+if [ -n "$AUDIO_ASSET_DIR" ]; then
+  mkdir -p "$DIST/audio-asset"
+  cp "$AUDIO_ASSET_DIR"/* "$DIST/audio-asset/"
 fi
 
 VERSION="$(date -u +%Y%m%d-%H%M%S)"

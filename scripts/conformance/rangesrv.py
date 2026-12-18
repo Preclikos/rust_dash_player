@@ -7,6 +7,7 @@ between HI and LO kbit/s every PERIOD_S seconds (starting with HI), shared by
 all connections: an ABR test bed for a fluctuating connection.
 """
 import os, re, sys, threading, time
+import mimetypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 POSITIONAL = [a for a in sys.argv[1:] if not a.startswith("--") and not re.match(r"^\d+:\d+:\d+$", a)]
@@ -59,7 +60,8 @@ class H(BaseHTTPRequestHandler):
         end = min(end, size - 1)
         length = end - start + 1
         self.send_response(status)
-        self.send_header("Content-Type", "application/octet-stream")
+        # A page served from here must run its scripts / stylesheets.
+        self.send_header("Content-Type", mimetypes.guess_type(path)[0] or "application/octet-stream")
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
         # One request per connection: with keep-alive, a pooled connection the

@@ -32,6 +32,8 @@ param(
     [ValidateSet('release', 'dev')]
     [string]$Profile = 'release',
     [string]$AssDir = '',
+    # Output of player-test/make-audio-asset.mjs (served as audio-asset/).
+    [string]$AudioAssetDir = '',
     [ValidateSet('s', 'z', '3')]
     [string]$OptLevel = 'z',
     # Same pin as build.sh: rustc 1.102.0-nightly (781473635 2026-12-17).
@@ -126,6 +128,12 @@ if ($AssDir) {
     }
     ConvertTo-Json -InputObject @($list) | ForEach-Object { [IO.File]::WriteAllText("$dist/assets/index.json", $_) }
     Write-Host "assets: $($list.Count) ASS file(s)"
+}
+
+if ($AudioAssetDir) {
+    New-Item -ItemType Directory -Force "$dist/audio-asset" | Out-Null
+    Copy-Item "$AudioAssetDir/*" "$dist/audio-asset/" -Force
+    Write-Host "audio asset: $AudioAssetDir"
 }
 
 $version = Get-Date -Format 'yyyyMMdd-HHmmss'

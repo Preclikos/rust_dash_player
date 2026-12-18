@@ -47,6 +47,7 @@
   // ------------------------------------------------------------- config --
   var testConfig = {};   // RP_BASE + 'test-config.json' (optional): {licence:{url,secret,secretId}, streams:[...]}
   var assets = [];       // RP_BASE + 'assets/index.json' (optional): [{file, lang, label}]
+  var audioAsset = false; // RP_BASE + 'audio-asset/manifest.mpd' (make-audio-asset.mjs): 3 audio tracks, clear
   function getJson(url) {
     return fetch(url, { cache: 'no-store' }).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; });
   }
@@ -179,6 +180,9 @@
       { id: 'eac3', name: 'E-AC-3 5.1 audio', opts: { audioPassthrough: true } },
       { id: 'engine', name: 'Engine decrypt (no EME, fallback)', opts: { decryptInEngine: true } }
     ];
+    if (audioAsset) {
+      list.push({ id: 'audio3', name: 'Audio switch asset (AAC · E-AC-3 · AC-3, clear)', url: new URL(BASE + 'audio-asset/manifest.mpd', location.href).href, opts: {} });
+    }
     if (testConfig.licence) {
       list.push({ id: 'wrapped', name: 'Wrapped licence v2 (' + (testConfig.licence.secretId ? 'sid' : 'blind') + ')', opts: {}, licence: testConfig.licence });
     }
@@ -414,7 +418,7 @@
       ctx.check(ch && /DD|E-AC|AC-3|ec-3/i.test(ch.label), 'audio is not (E-)AC-3: ' + (ch && ch.label));
     } },
     { id: 'audio_switch', name: 'Audio switch across every playable track, then seek', run: async function (ctx) {
-      await startAndPlay(ctx);
+      await startAndPlay(ctx, stream('audio3') || stream('auto'));
       if (tracks.audio.length < 2) { ctx.metric('audioTracks', tracks.audio.length); return ctx.skip('one audio track here'); }
       for (var i = 0; i < tracks.audio.length; i++) {
         var a = tracks.audio[(i + 1) % tracks.audio.length];
@@ -862,7 +866,8 @@
   Promise.all([
     RustPlayerTizen.load(BASE),
     getJson(BASE + 'test-config.json').then(function (c) { testConfig = c || {}; }),
-    getJson(BASE + 'assets/index.json').then(function (a) { assets = a || []; })
+    getJson(BASE + 'assets/index.json').then(function (a) { assets = a || []; }),
+    fetch(BASE + 'audio-asset/manifest.mpd', { cache: 'no-store' }).then(function (r) { audioAsset = r.ok; }, function () {})
   ]).then(function () {
     if (q.log) { RustPlayerTizen.setLogLevel(q.log); }
     showMenu();
