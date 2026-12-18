@@ -86,7 +86,7 @@ pub struct MseOptions {
     /// Decrypt in the engine and append clear fMP4 instead of using the
     /// browser's ClearKey CDM (fallback).
     pub decrypt_in_engine: bool,
-    /// Dolby Vision representations allowed (BlackZone's DV toggle). They
+    /// Dolby Vision representations allowed (the host app's DV setting). They
     /// play as their HDR10 base layer through MSE; needs `hdr` too.
     pub dolby_vision: bool,
     /// Play without audio (test knob).
