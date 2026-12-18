@@ -73,3 +73,44 @@ pub fn as_json(results: &[(&'static str, String)]) -> String {
     s.push('}');
     s
 }
+
+/// The 64-bit integer ops folded into a u32, with no formatting involved:
+/// tells arithmetic apart from the string/memory path.
+pub fn i64_checksum() -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    let mut mix = |v: u64| {
+        h = (h ^ v as u32).wrapping_mul(0x0100_0193);
+        h = (h ^ (v >> 32) as u32).wrapping_mul(0x0100_0193);
+    };
+    let mut x: u64 = black_box(0x0123_4567_89ab_cdef);
+    for i in 0..300u64 {
+        let y = black_box(x ^ (i.wrapping_mul(0x9e37_79b9_7f4a_7c15)) | 1);
+        let k = (i % 64) as u32;
+        mix(x.wrapping_add(y));
+        mix(x.wrapping_sub(y));
+        mix(x.wrapping_mul(y));
+        mix(x / y);
+        mix(x % y);
+        mix((x as i64 / (y as i64 | 1)) as u64);
+        mix((x as i64 % (y as i64 | 1)) as u64);
+        mix(x << k);
+        mix(x >> k);
+        mix(((x as i64) >> k) as u64);
+        mix(x.rotate_left(k));
+        mix(x.rotate_right(k));
+        mix(x.leading_zeros() as u64 | (x.trailing_zeros() as u64) << 8 | (x.count_ones() as u64) << 16);
+        mix(((x < y) as u64) | (((x as i64) < (y as i64)) as u64) << 1 | ((x == y) as u64) << 2);
+        mix((x as f64) as u64 ^ ((x as i64) as f64).to_bits());
+        x = x.rotate_left(7) ^ y.wrapping_mul(3);
+    }
+    h
+}
+
+/// `n` bytes of `i % 251`, leaked; returns the address (forces memory growth
+/// for large `n`).
+pub fn alloc_pattern(n: u32) -> u32 {
+    let v: Vec<u8> = (0..n).map(|i| (i % 251) as u8).collect();
+    let p = v.as_ptr() as usize as u32;
+    std::mem::forget(v);
+    p
+}

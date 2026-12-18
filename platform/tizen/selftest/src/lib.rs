@@ -22,6 +22,18 @@ mod web {
         format!("{:x}", crate::cases::bench_u64(n))
     }
 
+    /// The i64 ops folded into a u32 (no formatting, no strings).
+    #[wasm_bindgen]
+    pub fn i64_checksum() -> u32 {
+        crate::cases::i64_checksum()
+    }
+
+    /// Leak `n` bytes of `i % 251`; returns their address.
+    #[wasm_bindgen]
+    pub fn alloc_pattern(n: u32) -> u32 {
+        crate::cases::alloc_pattern(n)
+    }
+
     /// A static string, no formatting at all.
     #[wasm_bindgen]
     pub fn constant() -> String {

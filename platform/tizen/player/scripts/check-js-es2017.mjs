@@ -16,6 +16,12 @@ let src = readFileSync(file, 'utf8');
 if (flag === '--fix') {
   // const className = /\[object ([^\]]+)\]/.exec(toStringOutput)?.[1];
   src = src.replace(/(\/\\\[object \(\[\^\\\]\]\+\)\\\]\/\.exec\(([A-Za-z_$][\w$]*)\))\?\.\[1\]/g, '($1 || [])[1]');
+  // wasm-bindgen refreshes its cached typed-array views of wasm memory only
+  // when the cached one reads byteLength 0, i.e. it assumes memory.grow
+  // detaches the old ArrayBuffer. Chromium 63 on 32-bit ARM (Samsung 2019
+  // TVs) keeps the old buffer alive with its old contents, so every string
+  // read after the first growth came from a stale copy. Compare identity.
+  src = src.replace(/(cached\w+Memory0)\.byteLength === 0/g, '$1.buffer !== wasm.memory.buffer');
   writeFileSync(file, src);
 }
 
@@ -58,6 +64,10 @@ function strip(s) {
   return out;
 }
 
+if (/cached\w+Memory0\.byteLength === 0/.test(src)) {
+  console.log(file + ': memory view cache still keyed on byteLength === 0 (run with --fix)');
+  process.exit(1);
+}
 const code = strip(src);
 const lines = code.split('\n');
 const bad = [];
