@@ -61,9 +61,9 @@ needed; it is not part of this platform.
   MediaSource. `SourceBuffer.changeType` does not exist.
 - Negative timestamps after `timestampOffset` make Chrome drop video up to
   the next keyframe: edit lists are applied with a forward shift.
-- MSE reports 96 kHz AAC as supported and then fails to decode it: pruned
-  up front when the UA says Tizen, and on any engine a decode error on
-  > 48 kHz audio drops those tracks and playback continues on another. Dolby Vision p7/8 plays as its HEVC Main10 base layer.
+- An audio decode error (an MSE implementation can claim support it does
+  not have) drops that audio representation and playback continues on
+  another at the same position. No user-agent checks anywhere. Dolby Vision p7/8 plays as its HEVC Main10 base layer.
 - The platform pauses the `<video>` when the app is hidden and resumes it on
   return, with JS frozen meanwhile; the engine follows the element and its
   timers skip hidden time.

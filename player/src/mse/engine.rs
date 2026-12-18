@@ -140,9 +140,8 @@ pub struct MseOptions {
     pub video_pref: Option<String>,
     /// Keep the starting representation (ABR off until `select_video_auto`).
     pub fixed_video: bool,
-    /// Audio representations above this sample rate are dropped. Tizen's
-    /// MSE reports 96 kHz AAC as supported and then fails to decode it
-    /// (MEDIA_ERR_DECODE after ~3 s, measured on a 2019 TV).
+    /// Audio representations above this sample rate are dropped (a host
+    /// that knows its target cannot decode them). `None`: no limit.
     pub max_audio_sample_rate: Option<u32>,
 }
 
@@ -1694,8 +1693,11 @@ impl MsePlayer {
                 return;
             }
             let err = p.0.video.error();
-            if err.as_ref().is_some_and(|e| e.code() == 3) && p.recover_high_rate_audio() {
-                return;
+            if err.as_ref().is_some_and(|e| e.code() == 3) {
+                let audio_side = err.as_ref().is_some_and(|e| e.message().to_ascii_lowercase().contains("audio"));
+                if p.recover_audio(audio_side) {
+                    return;
+                }
             }
             let detail = err
                 .map(|e| format!("media error {}: {}", e.code(), e.message()))
@@ -1720,12 +1722,14 @@ impl MsePlayer {
         });
     }
 
-    /// A decode error while audio above 48 kHz plays: some MSE
-    /// implementations (Tizen's) report 96 kHz AAC as supported and then fail
-    /// to decode it, so no capability check can catch it up front. Drop the
-    /// > 48 kHz audio representations and rebuild at the same position on
-    /// another track. `false` when that does not apply (the error is fatal).
-    fn recover_high_rate_audio(&self) -> bool {
+    /// A decode error the audio caused (`audio_side`: the element's message
+    /// says so), or one while > 48 kHz audio plays (the usual case of a
+    /// decoder that accepts a configuration it cannot play): drop the audio
+    /// representation that played and rebuild at the same position on
+    /// another. An MSE implementation can claim support it does not have,
+    /// so no capability check catches this up front. `false` when it does not
+    /// apply or no other audio is left (the error is then fatal).
+    fn recover_audio(&self, audio_side: bool) -> bool {
         let i = &self.0;
         let pos = self.media_time();
         {
@@ -1733,26 +1737,30 @@ impl MsePlayer {
             let Some(t) = t.as_mut() else { return false };
             let mut s = i.sel.borrow_mut();
             let Some(s) = s.as_mut() else { return false };
-            let rate = t.audio.get(s.audio.0).and_then(|a| a.representations.get(s.audio.1)).map(|r| r.audio_sampling_rate);
-            if !rate.is_some_and(|r| r > 48_000) {
+            let Some(failed) = t.audio.get(s.audio.0).and_then(|a| a.representations.get(s.audio.1)).cloned() else {
+                return false;
+            };
+            if !audio_side && failed.audio_sampling_rate <= 48_000 {
+                return false;
+            }
+            let others = t.audio.iter().map(|a| a.representations.len()).sum::<usize>();
+            if others < 2 {
                 return false;
             }
             for a in &mut t.audio {
-                a.representations.retain(|r| r.audio_sampling_rate == 0 || r.audio_sampling_rate <= 48_000);
+                a.representations.retain(|r| r.id != failed.id);
             }
             t.audio.retain(|a| !a.representations.is_empty());
-            if t.audio.is_empty() {
-                return false;
-            }
             s.audio = (0, 0);
             log::warn!(
-                "[mse] decode error on {} Hz audio: dropping > 48 kHz audio, continuing on {} at {:.1} s",
-                rate.unwrap_or(0),
+                "[mse] decode error on audio {} ({}, {} Hz): dropped, continuing on {} at {:.1} s",
+                failed.id,
+                failed.codecs,
+                failed.audio_sampling_rate,
                 t.audio[0].representations[0].codecs,
                 pos
             );
         }
-        i.opts.borrow_mut().max_audio_sample_rate = Some(48_000);
         // Now, not when the rebuild task runs: the feeders' appends fail on
         // the errored element right away and must read as stale, not fatal.
         i.gen.set(i.gen.get().wrapping_add(1));
