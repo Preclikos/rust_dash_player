@@ -29,6 +29,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 mod alloc;
+mod ass_offload;
 
 #[wasm_bindgen(start)]
 fn init() {
@@ -291,6 +292,8 @@ impl TizenPlayer {
         }
         let player = MsePlayer::new(video, canvas, Some(interceptor), events);
         player.set_license_resolver(Arc::new(JsKeyResolver(host.clone())));
+        // ASS renders in the second module, started on the first ASS track.
+        player.set_ass_offload(Arc::new(ass_offload::TizenAssOffload::new()));
         TizenPlayer { player, host }
     }
 

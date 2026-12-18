@@ -11,6 +11,7 @@ v2), ABR, buffering and subtitles, and appends the original fMP4 to a
 |---|---|
 | `player/` | `bridge-tizen` (wasm-bindgen shell, `TizenPlayer`), the JS API (`js/rustplayer-tizen.js`, global `RustPlayerTizen`), a minimal demo, build scripts and the wasm/JS checkers |
 | `player-test/` | the test app: stream picker, transport, track/style menu, HUD, automated scenario run with a JSON report |
+| `ass/` | the ASS renderer as a second module (`rustplayer_tizen_ass`), loaded into a Worker on the first ASS track — the main module is built with the player's `ass-render` feature off, halving its code (and its compile time on a TV) |
 | `selftest/` | toolchain self-test for a TV's engine (integer/float/formatting/memory checks against native results) |
 | `player-dist/` | build output (git-ignored) — the directory the Tizen shell loads as `RP_BASE` |
 
@@ -61,4 +62,9 @@ Every build then runs:
   timers skip hidden time.
 - Seeks land on the previous keyframe; read the position back from the player.
 - The compiled module cannot be stored in IndexedDB (DataCloneError on the
-  2019 TV): the ~7 s compile happens at every start.
+  2019 TV): the compile happens at every start, so the main module is kept
+  small (ASS lives in the second module).
+- The host gates code requests by a token the page's fetch/XHR hook
+  appends: the ASS worker's script and wasm are fetched on the page and the
+  Worker runs from a Blob URL (`RustPlayerTizen.startAssWorker`), never
+  `new Worker(url)` / `importScripts`.

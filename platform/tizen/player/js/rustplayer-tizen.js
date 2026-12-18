@@ -18,6 +18,37 @@
   /* global wasm_bindgen */
   function glue() { return typeof wasm_bindgen === 'function' ? wasm_bindgen : g.wasm_bindgen; }
   var loading = null;
+  var assWorker = null;
+  var loadedBase = '';
+
+  // Runs inside the ASS Worker, after the polyfills and the ASS module's
+  // wasm-bindgen glue (`wasm_bindgen` is that module's in the worker's scope).
+  var ASS_WORKER_JS = [
+    'var renderer = null, queue = [];',
+    'function handle(m) {',
+    '  if (m.type === "script") { renderer.loadScript(m.id, m.text, m.offset); }',
+    '  else if (m.type === "font") { renderer.addFont(m.bytes); }',
+    '  else if (m.type === "render") {',
+    '    var out;',
+    '    try { out = renderer.render(m.script, m.events, m.time, m.w, m.h, m.par, m.coeff, m.sw, m.sh, m.relayout); }',
+    '    catch (e) { out = { kind: "empty", error: String(e) }; }',
+    '    self.postMessage({ id: m.id, out: out }, out.rgba ? [out.rgba.buffer] : []);',
+    '  }',
+    '}',
+    'self.onmessage = function (e) {',
+    '  var m = e.data;',
+    '  if (m.type === "init") {',
+    '    wasm_bindgen({ module_or_path: m.wasm }).then(function () {',
+    '      renderer = new wasm_bindgen.AssWorker();',
+    '      for (var i = 0; i < queue.length; i++) { handle(queue[i]); }',
+    '      queue = [];',
+    '      self.postMessage({ ready: true });',
+    '    }, function (err) { self.postMessage({ failed: String(err) }); });',
+    '    return;',
+    '  }',
+    '  if (renderer) { handle(m); } else { queue.push(m); }',
+    '};'
+  ].join('\n');
 
   // Compiled-module cache: a TV spends seconds compiling the module, so the
   // compiled WebAssembly.Module is kept in IndexedDB (structured clone of a
@@ -64,6 +95,7 @@
       }
       var base = baseUrl || '';
       if (base && base.charAt(base.length - 1) !== '/') { base += '/'; }
+      loadedBase = base;
       // Fetch and compile here rather than in the glue, so each stage is
       // timed (a 2019 TV spends seconds compiling the module).
       var t0 = performance.now();
@@ -106,6 +138,42 @@
     create: function (video, canvas, host) {
       if (!api.TizenPlayer) { throw new Error('RustPlayerTizen.load() first'); }
       return new api.TizenPlayer(video, canvas || null, host || {});
+    },
+    // The ASS renderer module in a Worker (called by the player on the first
+    // ASS track). Everything is fetched here, through the page's fetch — the
+    // host gates code requests by a token the page's fetch/XHR hook appends,
+    // which a `new Worker(url)` / importScripts() would not carry — and the
+    // Worker runs from a Blob URL with the wasm bytes handed over.
+    startAssWorker: function () {
+      if (assWorker) { return assWorker; }
+      var text = function (r) { if (!r.ok) { throw new Error('HTTP ' + r.status + ' ' + r.url); } return r.text(); };
+      var t0 = performance.now();
+      assWorker = Promise.all([
+        fetch(loadedBase + 'polyfills.js').then(text),
+        fetch(loadedBase + 'pkg/rustplayer_tizen_ass.js').then(text),
+        fetch(loadedBase + 'pkg/rustplayer_tizen_ass_bg.wasm').then(function (r) {
+          if (!r.ok) { throw new Error('HTTP ' + r.status + ' ass wasm'); }
+          return r.arrayBuffer();
+        })
+      ]).then(function (r) {
+        var src = r[0] + '\n' + r[1] + '\n' + ASS_WORKER_JS;
+        var url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+        var w = new Worker(url);
+        var bytes = r[2].byteLength;
+        return new Promise(function (resolve, reject) {
+          w.onmessage = function (e) {
+            var d = e.data || {};
+            if (d.ready) {
+              w.onmessage = null;
+              if (g.console) { console.log('[rustplayer] ASS module ready +' + Math.round(performance.now() - t0) + ' ms (' + bytes + ' B wasm)'); }
+              resolve(w);
+            } else if (d.failed) { reject(new Error(d.failed)); }
+          };
+          w.onerror = function (e) { reject(new Error(e.message || 'ASS worker error')); };
+          w.postMessage({ type: 'init', wasm: r[2] }, [r[2]]);
+        });
+      });
+      return assWorker;
     },
     testStream: function () { return glue().testStream(); },
     // {grows, bytes}: wasm memory.grow calls so far and memory size.

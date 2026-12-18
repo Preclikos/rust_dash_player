@@ -96,6 +96,14 @@ chardetng = "1.0"
 # Native (everything but the browser): the Tokio runtime the engine runs
 # on, HTTP/2 for the CDN fetches, cpal for PCM output, and the Vulkan
 # bindings behind the D3D11/VAAPI/AHardwareBuffer zero-copy imports.
+[features]
+default = ["ass-render"]
+# The ASS renderer (shaping, outlines, rasterization: harfrust, skrifa, zeno —
+# a third of the wasm code). Off, ASS frames render only through an
+# `AssOffload` (the Tizen build loads the renderer as a second module, in a
+# Worker, on the first ASS track).
+ass-render = []
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokio = { version = "1.52", features = ["full"] }
 reqwest = { version = "0.13", default-features = false, features = ["http2"] }

@@ -126,6 +126,11 @@ build_wasm() { # package lib-name out-dir out-name
 }
 
 build_wasm bridge-tizen rustplayer_tizen "$DIST/pkg" rustplayer_tizen
+# The ASS renderer, a second module loaded in a Worker on the first ASS track
+# (built on its own: the main module above has the player's ass-render off).
+build_wasm tizen-ass rustplayer_tizen_ass "$DIST/pkg-ass" rustplayer_tizen_ass
+mv "$DIST/pkg-ass/rustplayer_tizen_ass.js" "$DIST/pkg-ass/rustplayer_tizen_ass_bg.wasm" "$DIST/pkg/"
+rm -rf "$DIST/pkg-ass"
 build_wasm tizen-selftest tizen_selftest "$DIST/selftest/pkg" tizen_selftest
 
 # --- JS, manifests, assets ------------------------------------------------------

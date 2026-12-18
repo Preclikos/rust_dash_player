@@ -8,8 +8,13 @@ edition = "2021"
 # resolve_key), and the open_url→prepare→tracks→play orchestration. The
 # platform crates (platform/android, platform/ios) are thin shells over this.
 
+[features]
+default = ["ass-render"]
+# Forwarded to the player (see player/Cargo.toml); the Tizen build turns it off.
+ass-render = ["player/ass-render"]
+
 [dependencies]
-player = { path = "../player" }
+player = { path = "../player", default-features = false }
 tokio = { version = "1.52", features = ["rt", "macros", "sync"] }
 async-trait = "0.1"
 log = "0.4"

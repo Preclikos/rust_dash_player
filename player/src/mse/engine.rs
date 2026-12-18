@@ -228,6 +228,8 @@ struct Inner {
     /// Style / inset set before the overlay exists, applied when it is built.
     pending_style: Cell<Option<SubtitleStyle>>,
     pending_inset: Cell<Option<u32>>,
+    /// Where ASS frames render (installed on the overlay when it is built).
+    ass_offload: RefCell<Option<Arc<dyn crate::renderers::subtitle::AssOffload>>>,
     text_active: Arc<StdMutex<Option<TextRepresentation>>>,
     text_target: Arc<AtomicU64>,
     text_stop_epoch: Arc<AtomicU64>,
@@ -515,6 +517,7 @@ impl MsePlayer {
             subs_canvas: canvas,
             pending_style: Cell::new(None),
             pending_inset: Cell::new(None),
+            ass_offload: RefCell::new(None),
             text_active: Arc::new(StdMutex::new(None)),
             text_target: Arc::new(AtomicU64::new(0)),
             text_stop_epoch: Arc::new(AtomicU64::new(0)),
@@ -551,6 +554,9 @@ impl MsePlayer {
         }
         if let Some(px) = self.0.pending_inset.take() {
             s.set_safe_bottom(px);
+        }
+        if let Some(off) = self.0.ass_offload.borrow().as_ref() {
+            s.overlay.set_ass_offload(Arc::clone(off));
         }
         let (w, h) = self.0.picture.get();
         if w > 0 {
@@ -2005,6 +2011,15 @@ impl MsePlayer {
             s.clear();
             s.paint(self.position_ms() as i64);
         }
+    }
+
+    /// Render ASS frames through `offload` (a build without the `ass-render`
+    /// feature has no other way to draw them).
+    pub fn set_ass_offload(&self, offload: Arc<dyn crate::renderers::subtitle::AssOffload>) {
+        if let Some(s) = self.subs_if_built() {
+            s.overlay.set_ass_offload(Arc::clone(&offload));
+        }
+        *self.0.ass_offload.borrow_mut() = Some(offload);
     }
 
     pub fn set_subtitle_style(&self, style: SubtitleStyle) {

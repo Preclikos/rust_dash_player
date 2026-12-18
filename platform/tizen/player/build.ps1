@@ -99,6 +99,11 @@ function Build-Wasm([string]$crateDir, [string]$outDir, [string]$outName) {
 }
 
 Build-Wasm '.' "$dist/pkg" 'rustplayer_tizen'
+# The ASS renderer, a second module loaded in a Worker on the first ASS track
+# (built on its own: the main module above has the player's ass-render off).
+Build-Wasm '../ass' "$dist/pkg-ass" 'rustplayer_tizen_ass'
+Move-Item "$dist/pkg-ass/rustplayer_tizen_ass.js", "$dist/pkg-ass/rustplayer_tizen_ass_bg.wasm" "$dist/pkg/" -Force
+Remove-Item "$dist/pkg-ass" -Recurse -Force
 Build-Wasm '../selftest' "$dist/selftest/pkg" 'tizen_selftest'
 
 # JS: player API, demo, test app, self-test harness.

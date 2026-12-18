@@ -1306,7 +1306,7 @@ impl SubtitleOverlay {
                 shutdown: false,
                 max_cue_span_ms: 0,
                 ass: None,
-                ass_renderer: Arc::new(Mutex::new(ass::AssRenderer::new())),
+                ass_renderer: Arc::new(Mutex::new(new_ass_renderer())),
                 picture_w: 0,
                 picture_h: 0,
                 ass_relayout: false,
@@ -1391,8 +1391,18 @@ impl SubtitleOverlay {
         if let Some(off) = self.offload.lock().unwrap().as_ref() {
             off.target.add_font(shared);
         }
-        let renderer = Arc::clone(&self.shared.inner.lock().unwrap().ass_renderer);
-        let n = renderer.lock().unwrap().add_font(bytes);
+        #[cfg(feature = "ass-render")]
+        let n = {
+            let renderer = Arc::clone(&self.shared.inner.lock().unwrap().ass_renderer);
+            let n = renderer.lock().unwrap().add_font(bytes);
+            n
+        };
+        // No renderer here: the font went to the offload; count it as one.
+        #[cfg(not(feature = "ass-render"))]
+        let n = {
+            drop(bytes);
+            1
+        };
         if n > 0 {
             self.with_inner_notify(|inner| {
                 if inner.ass.is_some() {
@@ -2001,6 +2011,7 @@ impl Drop for SubtitleOverlay {
 /// releases it atomically, so a notify can't slip in between the check and
 /// the wait.
 fn raster_worker(shared: Arc<Shared>) {
+    #[cfg(feature = "ass-render")]
     ass::background_priority();
     loop {
         let job = {
@@ -2125,12 +2136,34 @@ impl AssFrame {
     }
 }
 
+/// The overlay's own ASS renderer; without `ass-render` an empty one that
+/// is never asked to render (no built-in faces, so none of the font stack
+/// is linked in).
+fn new_ass_renderer() -> ass::AssRenderer {
+    #[cfg(feature = "ass-render")]
+    {
+        ass::AssRenderer::new()
+    }
+    #[cfg(not(feature = "ass-render"))]
+    {
+        ass::AssRenderer::without_fonts()
+    }
+}
+
 /// Do the expensive part of a job (no lock held).
 fn bake(job: &RasterJob) -> Baked {
     match &job.ass {
         None => Baked::Text(rasterizer::rasterize_cue(
             &job.fonts, &job.text, &job.layout, job.target_w, job.type_h, &job.style,
         )),
+        #[cfg(not(feature = "ass-render"))]
+        Some(_) => {
+            // Without the renderer an ASS frame only comes from the offload.
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| log::warn!("[subs/ass] no ASS renderer in this build and no offload available"));
+            Baked::Ass(AssFrame::Empty)
+        }
+        #[cfg(feature = "ass-render")]
         Some(a) => {
             let mut r = a.renderer.lock().unwrap();
             if a.relayout {

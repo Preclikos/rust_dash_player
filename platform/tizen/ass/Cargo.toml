@@ -1,0 +1,26 @@
+[package]
+name = "tizen-ass"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+# rustplayer_tizen_ass.js + rustplayer_tizen_ass_bg.wasm (no-modules, global
+# `rp_ass`): the ASS renderer for the Tizen player, loaded into a Worker on
+# the first ASS track so the main module compiles without it.
+name = "rustplayer_tizen_ass"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+player = { path = "../../../player" }
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+log = "0.4"
+console_log = "1"
+console_error_panic_hook = "0.1"
+dlmalloc = "0.2"
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
+[package.metadata.wasm-pack.profile.dev]
+wasm-opt = false

@@ -151,6 +151,7 @@ const PARALLEL_MIN_EVENTS: usize = 8;
 /// subtitle rendering must yield to decoding, presenting and audio — on a
 /// weak 4-core TV stick a busy typeset frame otherwise costs video frames.
 /// The overlay worker and every render lane call it.
+#[cfg_attr(not(feature = "ass-render"), allow(dead_code))]
 pub fn background_priority() {
     #[cfg(target_os = "android")]
     // SAFETY: plain syscall; `who` 0 is the calling thread on Linux.
@@ -348,6 +349,21 @@ impl Default for AssRenderer {
 }
 
 impl AssRenderer {
+    /// A renderer with no faces at all (a build that renders ASS elsewhere,
+    /// see the `ass-render` feature): references none of the font stack.
+    #[cfg_attr(feature = "ass-render", allow(dead_code))]
+    pub fn without_fonts() -> Self {
+        Self {
+            base: Vec::new(),
+            caches: Caches::new(FontDb::default(), BITMAP_CACHE_BYTES),
+            lanes: Vec::new(),
+            script: None,
+            fixed: HashMap::default(),
+            fixed_frame: (0, 0),
+            added: std::collections::HashSet::new(),
+        }
+    }
+
     pub fn new() -> Self {
         let base: Vec<Arc<Face>> = fonts::builtin_faces().into_iter().map(Arc::new).collect();
         let mut db = FontDb::default();
