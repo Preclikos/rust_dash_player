@@ -20,7 +20,34 @@ use crate::SubtitleStyle;
 #[derive(Clone)]
 pub(super) struct FontSet {
     pub primary: Arc<fontdue::Font>,
-    pub fallback: Option<Arc<fontdue::Font>>,
+    pub fallback: Option<Arc<LazyFont>>,
+}
+
+/// The fallback face, parsed the first time a glyph is looked up in it.
+///
+/// fontdue builds outlines for every glyph when it parses a font: DejaVu
+/// Sans costs ~120 ms and ~12 MB on a desktop, many seconds on a TV — paid
+/// at start-up for a face most cues never touch (it only supplies what
+/// Roboto lacks: ♪, some dashes and quotes).
+pub(super) struct LazyFont(std::sync::OnceLock<Option<fontdue::Font>>);
+
+impl LazyFont {
+    /// The embedded DejaVu Sans, not parsed yet.
+    pub(super) fn embedded_fallback() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    /// An already parsed face.
+    #[cfg(test)]
+    pub(super) fn loaded(font: fontdue::Font) -> Self {
+        let cell = std::sync::OnceLock::new();
+        let _ = cell.set(Some(font));
+        Self(cell)
+    }
+
+    pub(super) fn get(&self) -> Option<&fontdue::Font> {
+        self.0.get_or_init(fallback_font).as_ref()
+    }
 }
 
 impl FontSet {
@@ -30,7 +57,7 @@ impl FontSet {
         if self.primary.lookup_glyph_index(ch) != 0 {
             return &self.primary;
         }
-        match &self.fallback {
+        match self.fallback.as_ref().and_then(|l| l.get()) {
             Some(f) if f.lookup_glyph_index(ch) != 0 => f,
             _ => &self.primary,
         }
@@ -379,7 +406,7 @@ mod tests {
         // Roboto has no music note; ExoPlayer gets it from the platform's
         // font fallback. Ours is the embedded DejaVu.
         let roboto = Arc::new(default_font().expect("embedded primary font"));
-        let dejavu = Arc::new(fallback_font().expect("embedded fallback font"));
+        let dejavu = Arc::new(LazyFont::loaded(fallback_font().expect("embedded fallback font")));
         assert_eq!(roboto.lookup_glyph_index('\u{266A}'), 0, "Roboto lacks U+266A");
         assert_ne!(dejavu.lookup_glyph_index('\u{266A}'), 0, "DejaVu carries U+266A");
         let set = FontSet { primary: Arc::clone(&roboto), fallback: Some(Arc::clone(&dejavu)) };

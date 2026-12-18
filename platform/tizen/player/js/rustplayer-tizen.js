@@ -18,6 +18,42 @@
   /* global wasm_bindgen */
   function glue() { return typeof wasm_bindgen === 'function' ? wasm_bindgen : g.wasm_bindgen; }
   var loading = null;
+
+  // Compiled-module cache: a TV spends seconds compiling the module, so the
+  // compiled WebAssembly.Module is kept in IndexedDB (structured clone of a
+  // Module) under the bundle version. Engines that cannot clone a Module
+  // (newer Chromium removed it) simply miss every time.
+  var DB = 'rustplayer-wasm', STORE = 'modules';
+  function idb() {
+    return new Promise(function (resolve, reject) {
+      if (!g.indexedDB) { return reject(new Error('no IndexedDB')); }
+      var r = g.indexedDB.open(DB, 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore(STORE); };
+      r.onsuccess = function () { resolve(r.result); };
+      r.onerror = function () { reject(r.error); };
+    });
+  }
+  function cacheGet(key) {
+    return idb().then(function (db) {
+      return new Promise(function (resolve) {
+        var q = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
+        q.onsuccess = function () { resolve(q.result instanceof WebAssembly.Module ? q.result : null); };
+        q.onerror = function () { resolve(null); };
+      });
+    }).catch(function () { return null; });
+  }
+  function cachePut(key, mod) {
+    idb().then(function (db) {
+      var st = db.transaction(STORE, 'readwrite').objectStore(STORE);
+      st.clear();
+      try {
+        st.put(mod, key);
+        if (g.console) { console.log('[rustplayer] compiled module cached'); }
+      } catch (e) {
+        if (g.console) { console.log('[rustplayer] module cache unavailable: ' + (e && e.name)); }
+      }
+    }).catch(function () {});
+  }
   var api = {
     stages: {},
     load: function (baseUrl) {
@@ -35,15 +71,30 @@
         api.stages[name] = Math.round(performance.now() - t0);
         if (g.console) { console.log('[rustplayer] load stage ' + name + ' +' + api.stages[name] + ' ms'); }
       };
-      loading = fetch(base + 'pkg/rustplayer_tizen_bg.wasm').then(function (r) {
-        if (!r.ok) { throw new Error('wasm HTTP ' + r.status); }
-        return r.arrayBuffer();
-      }).then(function (buf) {
-        api.wasmBytes = buf.byteLength;
-        stage('fetched');
-        return WebAssembly.compile(buf);
+      var key = g.RP_BUNDLE_VERSION ? 'rustplayer_tizen@' + g.RP_BUNDLE_VERSION : null;
+      var fresh = function () {
+        return fetch(base + 'pkg/rustplayer_tizen_bg.wasm').then(function (r) {
+          if (!r.ok) { throw new Error('wasm HTTP ' + r.status); }
+          return r.arrayBuffer();
+        }).then(function (buf) {
+          api.wasmBytes = buf.byteLength;
+          stage('fetched');
+          return WebAssembly.compile(buf);
+        }).then(function (mod) {
+          stage('compiled');
+          if (key) { cachePut(key, mod); }
+          return mod;
+        });
+      };
+      loading = (key ? cacheGet(key) : Promise.resolve(null)).then(function (mod) {
+        if (mod) {
+          api.moduleCache = 'hit';
+          stage('module_from_cache');
+          return mod;
+        }
+        api.moduleCache = key ? 'miss' : 'off';
+        return fresh();
       }).then(function (mod) {
-        stage('compiled');
         return wb({ module_or_path: mod });
       }).then(function () {
         stage('instantiated');
@@ -57,6 +108,8 @@
       return new api.TizenPlayer(video, canvas || null, host || {});
     },
     testStream: function () { return glue().testStream(); },
+    // {grows, bytes}: wasm memory.grow calls so far and memory size.
+    memoryStats: function () { return glue().memoryStats(); },
     setLogLevel: function (level) { glue().setLogLevel(level); }
   };
   g.RustPlayerTizen = api;

@@ -113,7 +113,7 @@
       opts.clearKeys = ts.clearKeys;
     }
     var c0 = performance.now();
-    var host = assign({ onEvent: onEvent, onStage: function (name, ms) { log('stage ' + name + ' +' + Math.round(ms - c0) + ' ms'); } }, hostExtra || {});
+    var host = assign({ onEvent: onEvent, onStage: function (name, ms) { var m = RustPlayerTizen.memoryStats(); log('stage ' + name + ' +' + Math.round(ms - c0) + ' ms (memory ' + Math.round(m.bytes / 1048576) + ' MiB, ' + m.grows + ' grows)'); } }, hostExtra || {});
     player = RustPlayerTizen.create(video, canvas, host);
     g.RP_PLAYER = player;
     curStream = stream;
@@ -267,10 +267,17 @@
   // (first failed check fails the scenario), ctx.skip(reason).
   var SCENARIOS = [
     { id: 'startup', name: 'Start: TTFF, low-start rung (≤720p), ABR climbs', run: async function (ctx) {
-      await startAndPlay(ctx);
-      var d = dbg();
-      ctx.metric('startHeight', d.videoH);
-      ctx.check(d.videoH <= 720, 'start rung ' + d.videoH + 'p > 720p');
+      // The rung of the FIRST video segment (by "playing" ABR may have climbed).
+      var t0 = now();
+      startPlayer(stream('auto'));
+      var fv = await waitFor(function (e) { return e.type === 'track_changed' && e.kind === 'video'; }, 30000);
+      var playing = counters.playing ? true : await waitFor(isType('playing'), 20000);
+      ctx.metric('ttffMs', playing ? now() - t0 : null);
+      ctx.check(playing, 'no "playing" within 20 s');
+      var h = fv ? +(String(fv.label).match(/(\d+)p/) || [0, fv.label.indexOf('4K') >= 0 ? 2160 : 0])[1] : null;
+      ctx.metric('startLabel', fv ? fv.label : null);
+      ctx.metric('memoryStats', RustPlayerTizen.memoryStats());
+      ctx.check(h !== null && h <= 720, 'start rung ' + (fv ? fv.label : '?') + ' > 720p');
       await sleep(14000);
       ctx.metric('heightAfter14s', dbg().videoH);
     } },
@@ -544,16 +551,23 @@
       ctx.check(!tracks.video.some(function (x) { return /^(dvh|dvhe|av01)/.test(x.codecs) || x.dolbyVision; }), 'DV/AV1 offered with DV off');
       ctx.check(!tracks.audio.some(function (x) { return /opus/.test(x.codecs); }), 'Opus offered');
     } },
-    { id: 'rate', name: 'Playback rate 1.5×', run: async function (ctx) {
+    { id: 'rate', name: 'Playback rate 0.95 / 1.05 / 1.5 (achieved over 8 s each)', run: async function (ctx) {
       await startAndPlay(ctx);
       await sleep(2000);
-      player.setPlaybackRate(1.5);
-      var p0 = player.positionMs(), t0 = now();
-      await sleep(4000);
-      var ratio = (player.positionMs() - p0) / (now() - t0);
+      var rates = [0.95, 1.05, 1.5], worst = 0;
+      for (var i = 0; i < rates.length; i++) {
+        player.setPlaybackRate(rates[i]);
+        await sleep(1000); // settle
+        var p0 = player.positionMs(), t0 = now();
+        await sleep(8000);
+        var ratio = (player.positionMs() - p0) / (now() - t0);
+        ctx.metric('rate' + rates[i], +ratio.toFixed(3));
+        ctx.metric('elementRate' + rates[i], video.playbackRate);
+        worst = Math.max(worst, Math.abs(ratio - rates[i]));
+        if (player.positionMs() > 40000) { player.seekTo(3000); await sleep(2000); }
+      }
       player.setPlaybackRate(1.0);
-      ctx.metric('ratio', +ratio.toFixed(2));
-      ctx.check(ratio > 1.3 && ratio < 1.7, 'rate ' + ratio.toFixed(2));
+      ctx.check(worst < 0.03, 'achieved rate off by up to ' + worst.toFixed(3));
     } },
     { id: 'wrapped', name: 'Wrapped licence v2 (test-config.json)', run: async function (ctx) {
       if (!testConfig.licence) { return ctx.skip('no licence in test-config.json'); }

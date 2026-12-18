@@ -1,0 +1,8 @@
+{
+  "_comment": "Copy next to manifest.json as test-config.json. Licence = scripts/wrapped_licence_mock.py --bind 0.0.0.0 --port 8090 on the dev PC; secret = the mock's PUBLIC dev secret 'dev' (never accepted by a real backend). Drop secretId to test scenario B (blind scan).",
+  "licence": {
+    "url": "http://192.168.1.30:8090/licence/wrapped",
+    "secret": "0J2ccw-S1vBp8uFDIGAq3c23NTGDFIKvDjK0HHIdGOc",
+    "secretId": "dev"
+  }
+}

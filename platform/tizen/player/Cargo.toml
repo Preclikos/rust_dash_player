@@ -24,6 +24,8 @@ log = "0.4"
 console_log = "1"
 console_error_panic_hook = "0.1"
 hex = "0.4"
+# Global allocator growing memory in large chunks (src/alloc.rs).
+dlmalloc = "0.2"
 
 # The build lowers to MVP wasm itself (nightly build-std, target-cpu=mvp);
 # wasm-pack's bundled wasm-opt would re-validate with post-MVP features on.

@@ -590,7 +590,7 @@ struct Inner {
     /// The embedded DejaVu Sans, kept as the per-glyph fallback behind
     /// the primary (embedded Roboto, or whatever `set_font` installs) —
     /// see `rasterizer::FontSet`.
-    fallback: Option<Arc<fontdue::Font>>,
+    fallback: Option<Arc<rasterizer::LazyFont>>,
     /// Visual style (colours + size multiplier). Swapped by `set_style`;
     /// changing it drops the cached rasterization so the next draw rebuilds.
     style: SubtitleStyle,
@@ -1294,7 +1294,7 @@ impl SubtitleOverlay {
                 ass_scale_age: 0,
                 ass_on_draw_thread: false,
                 font: rasterizer::default_font().map(Arc::new),
-                fallback: rasterizer::fallback_font().map(Arc::new),
+                fallback: Some(Arc::new(rasterizer::LazyFont::embedded_fallback())),
                 style: SubtitleStyle::DEFAULT,
                 ready: Vec::new(),
                 generation: 0,

@@ -220,7 +220,14 @@ struct Inner {
     user_paused: Cell<bool>,
     resume_token: Cell<u32>,
     listeners: RefCell<Vec<(EventTarget, &'static str, Closure<dyn FnMut(web_sys::Event)>)>>,
-    subs: Option<Arc<MseSubs>>,
+    /// Built on first use (a subtitle selection): parsing the embedded fonts
+    /// and setting up the ASS renderer is the slowest thing the player does
+    /// on a TV, and most sessions never show subtitles.
+    subs: RefCell<Option<Arc<MseSubs>>>,
+    subs_canvas: Option<HtmlCanvasElement>,
+    /// Style / inset set before the overlay exists, applied when it is built.
+    pending_style: Cell<Option<SubtitleStyle>>,
+    pending_inset: Cell<Option<u32>>,
     text_active: Arc<StdMutex<Option<TextRepresentation>>>,
     text_target: Arc<AtomicU64>,
     text_stop_epoch: Arc<AtomicU64>,
@@ -473,7 +480,6 @@ impl MsePlayer {
         if let Some(i) = interceptor {
             http.set_interceptor(i);
         }
-        let subs = canvas.and_then(MseSubs::new).map(Arc::new);
         let inner = Rc::new(Inner {
             video,
             events,
@@ -497,7 +503,10 @@ impl MsePlayer {
             user_paused: Cell::new(false),
             resume_token: Cell::new(0),
             listeners: RefCell::new(Vec::new()),
-            subs,
+            subs: RefCell::new(None),
+            subs_canvas: canvas,
+            pending_style: Cell::new(None),
+            pending_inset: Cell::new(None),
             text_active: Arc::new(StdMutex::new(None)),
             text_target: Arc::new(AtomicU64::new(0)),
             text_stop_epoch: Arc::new(AtomicU64::new(0)),
@@ -511,8 +520,38 @@ impl MsePlayer {
             last_stats_emit: Cell::new(0.0),
         });
         let p = MsePlayer(inner);
+        p.stage("ctor_state");
         p.install_listeners();
+        p.stage("ctor_listeners");
         p
+    }
+
+    /// The subtitle overlay, built on first call (see `Inner::subs`).
+    fn subs(&self) -> Option<Arc<MseSubs>> {
+        if let Some(s) = self.0.subs.borrow().as_ref() {
+            return Some(Arc::clone(s));
+        }
+        let canvas = self.0.subs_canvas.clone()?;
+        self.stage("subs_overlay_begin");
+        let s = Arc::new(MseSubs::new(canvas)?);
+        self.stage("subs_overlay_built");
+        if let Some(st) = self.0.pending_style.take() {
+            crate::VideoSink::set_subtitle_style(s.as_ref(), st);
+        }
+        if let Some(px) = self.0.pending_inset.take() {
+            s.set_safe_bottom(px);
+        }
+        let (w, h) = self.0.picture.get();
+        if w > 0 {
+            s.set_picture(w, h);
+        }
+        *self.0.subs.borrow_mut() = Some(Arc::clone(&s));
+        Some(s)
+    }
+
+    /// The overlay only if it already exists (never builds it).
+    fn subs_if_built(&self) -> Option<Arc<MseSubs>> {
+        self.0.subs.borrow().clone()
     }
 
     // --- licence ------------------------------------------------------------
@@ -541,9 +580,11 @@ impl MsePlayer {
 
     /// Load `manifest_url` and start playback with `opts`.
     pub fn start(&self, manifest_url: String, opts: MseOptions) {
+        self.stage("start_enter");
         self.0.user_paused.set(opts.start_paused);
         *self.0.opts.borrow_mut() = opts;
         let me = self.clone();
+        self.stage("start_spawned");
         spawn_local(async move {
             if let Err((kind, detail)) = me.open(&manifest_url).await {
                 if !me.0.shut.get() {
@@ -573,7 +614,7 @@ impl MsePlayer {
         for s in i.eme_sessions.borrow_mut().drain(..) {
             let _ = s.close();
         }
-        if let Some(s) = &i.subs {
+        if let Some(s) = self.subs_if_built() {
             s.clear();
             s.paint(0);
         }
@@ -1604,11 +1645,11 @@ impl MsePlayer {
         if w > 0 && h > 0 && i.picture.get() != (w, h) {
             i.picture.set((w, h));
             (i.events)(MseEvent::VideoSize(w, h));
-            if let Some(s) = &i.subs {
+            if let Some(s) = self.subs_if_built() {
                 s.set_picture(w, h);
             }
         }
-        if let Some(s) = &i.subs {
+        if let Some(s) = self.subs_if_built() {
             s.paint(pos_ms as i64);
         }
         if i.media.borrow().is_none() {
@@ -1843,7 +1884,7 @@ impl MsePlayer {
             log::warn!("[mse] select_subtitle: no rep at {adapt}/{repr}");
             return;
         };
-        let Some(sink) = i.subs.clone() else {
+        let Some(sink) = self.subs() else {
             log::warn!("[mse] subtitles need the overlay canvas");
             return;
         };
@@ -1902,21 +1943,23 @@ impl MsePlayer {
         if let Some(s) = i.sel.borrow_mut().as_mut() {
             s.text = None;
         }
-        if let Some(s) = &i.subs {
+        if let Some(s) = self.subs_if_built() {
             s.clear();
             s.paint(self.position_ms() as i64);
         }
     }
 
     pub fn set_subtitle_style(&self, style: SubtitleStyle) {
-        if let Some(s) = &self.0.subs {
-            crate::VideoSink::set_subtitle_style(s.as_ref(), style);
+        match self.subs_if_built() {
+            Some(s) => crate::VideoSink::set_subtitle_style(s.as_ref(), style),
+            None => self.0.pending_style.set(Some(style)),
         }
     }
 
     pub fn set_subtitle_safe_inset_bottom(&self, px: u32) {
-        if let Some(s) = &self.0.subs {
-            s.set_safe_bottom(px);
+        match self.subs_if_built() {
+            Some(s) => s.set_safe_bottom(px),
+            None => self.0.pending_inset.set(Some(px)),
         }
     }
 
@@ -1939,7 +1982,7 @@ impl MsePlayer {
                 _ => (-1, 0, 0, 0, false, -1),
             }
         };
-        let bake = i.subs.as_ref().map(|s| s.last_bake_ms.load(Ordering::Relaxed) as f64 / 1000.0).unwrap_or(0.0);
+        let bake = self.subs_if_built().map(|s| s.last_bake_ms.load(Ordering::Relaxed) as f64 / 1000.0).unwrap_or(0.0);
         let c = i.counters.borrow();
         format!(
             r#"{{"mode":"{}","shiftMs":{:.3},"originMs":{:.3},"positionMs":{:.1},"videoRep":{},"videoW":{},"videoH":{},"videoBps":{},"abrAuto":{},"audioRep":{},"bufferVideoMs":{:.0},"bufferAudioMs":{:.0},"bufferedMiB":{:.2},"framesDecoded":{},"framesDropped":{},"bandwidthBps":{},"stalls":{},"retries":{},"cdmKeys":{},"lastSlowCueBakeMs":{:.1}}}"#,

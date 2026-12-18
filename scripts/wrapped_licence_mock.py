@@ -230,6 +230,8 @@ def load_table(a) -> list:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=8090)
+    ap.add_argument("--bind", default="127.0.0.1",
+                    help="address to listen on; 0.0.0.0 to serve a TV or phone on the LAN")
     ap.add_argument("--key", action="append", default=[], metavar="KID_HEX:KEY_HEX", help="extra/override key (repeatable)")
     ap.add_argument("--no-test-keys", action="store_true", help="serve only --key entries")
     ap.add_argument("--secret", action="append", default=[], metavar="ID:B64URL[:STATUS]",
@@ -253,7 +255,7 @@ def main():
     Handler.keys = {kid: bytes.fromhex(key) for kid, key in keys.items()}
     Handler.table = load_table(a)
 
-    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    srv = ThreadingHTTPServer((a.bind, a.port), Handler)
     print(f"[mock] wrapped licence v2 endpoint on http://localhost:{a.port}{Handler.path_suffix} "
           f"({len(Handler.keys)} key(s), {len(Handler.table)} client secret(s))", flush=True)
     for r in Handler.table:

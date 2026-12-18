@@ -28,6 +28,8 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
+mod alloc;
+
 #[wasm_bindgen(start)]
 fn init() {
     console_error_panic_hook::set_once();
@@ -284,6 +286,9 @@ impl TizenPlayer {
                 }
             }
         });
+        if let Some(f) = get_fn(&host, "onStage") {
+            let _ = f.call2(&host, &JsValue::from_str("ctor_enter"), &JsValue::from_f64(player::rt::perf_now_ms()));
+        }
         let player = MsePlayer::new(video, canvas, Some(interceptor), events);
         player.set_license_resolver(Arc::new(JsKeyResolver(host.clone())));
         TizenPlayer { player, host }
@@ -446,6 +451,17 @@ impl TizenPlayer {
         self.player.shutdown();
         let _ = &self.host;
     }
+}
+
+/// `{grows, bytes}`: `memory.grow` calls so far and the memory size.
+#[wasm_bindgen(js_name = memoryStats)]
+pub fn memory_stats() -> JsValue {
+    let o = js_sys::Object::new();
+    let grows = alloc::GROWS.load(std::sync::atomic::Ordering::Relaxed) as f64;
+    let bytes = (core::arch::wasm32::memory_size(0) * 65536) as f64;
+    let _ = Reflect::set(&o, &"grows".into(), &grows.into());
+    let _ = Reflect::set(&o, &"bytes".into(), &bytes.into());
+    o.into()
 }
 
 #[wasm_bindgen(js_name = setLogLevel)]
