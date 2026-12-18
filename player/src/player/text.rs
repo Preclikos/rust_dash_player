@@ -40,7 +40,7 @@ impl SubtitleLoadError {
 /// speaks: one representation carrying the cues, wrapped in its own
 /// adaptation set (a sidecar file has its own language and role, which is
 /// exactly what an adaptation set is for).
-pub(super) fn external_track(
+pub(crate) fn external_track(
     id: u32,
     parsed: crate::parsers::sidecar::ParsedSidecar,
     options: &ExternalSubtitleOptions,

@@ -19,6 +19,7 @@
   function glue() { return typeof wasm_bindgen === 'function' ? wasm_bindgen : g.wasm_bindgen; }
   var loading = null;
   var api = {
+    stages: {},
     load: function (baseUrl) {
       if (loading) { return loading; }
       var wb = glue();
@@ -27,7 +28,25 @@
       }
       var base = baseUrl || '';
       if (base && base.charAt(base.length - 1) !== '/') { base += '/'; }
-      loading = wb({ module_or_path: base + 'pkg/rustplayer_tizen_bg.wasm' }).then(function () {
+      // Fetch and compile here rather than in the glue, so each stage is
+      // timed (a 2019 TV spends seconds compiling the module).
+      var t0 = performance.now();
+      var stage = function (name) {
+        api.stages[name] = Math.round(performance.now() - t0);
+        if (g.console) { console.log('[rustplayer] load stage ' + name + ' +' + api.stages[name] + ' ms'); }
+      };
+      loading = fetch(base + 'pkg/rustplayer_tizen_bg.wasm').then(function (r) {
+        if (!r.ok) { throw new Error('wasm HTTP ' + r.status); }
+        return r.arrayBuffer();
+      }).then(function (buf) {
+        api.wasmBytes = buf.byteLength;
+        stage('fetched');
+        return WebAssembly.compile(buf);
+      }).then(function (mod) {
+        stage('compiled');
+        return wb({ module_or_path: mod });
+      }).then(function () {
+        stage('instantiated');
         api.TizenPlayer = wb.TizenPlayer;
         return api;
       });

@@ -127,8 +127,10 @@
     } else if (!cfg.url) {
       opts.clearKeys = ts.clearKeys;
     }
+    var c0 = performance.now();
     player = RustPlayerTizen.create(video, canvas, {
       onEvent: onEvent,
+      onStage: function (name, ms) { log('stage ' + name + ' +' + Math.round(ms - c0) + ' ms after create'); },
       intercept: g.RP_INTERCEPT || undefined,
       resolveKey: g.RP_RESOLVE_KEY || undefined
     });

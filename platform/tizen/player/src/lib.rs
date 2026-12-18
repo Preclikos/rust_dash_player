@@ -207,6 +207,8 @@ fn read_options(o: &JsValue) -> MseOptions {
     }
     m.decrypt_in_engine = get_bool(o, "decryptInEngine").unwrap_or(false);
     m.no_audio = get_bool(o, "noAudio").unwrap_or(false);
+    m.video_pref = get(o, "videoPref").map(|v| v.as_string().unwrap_or_else(|| format!("{}", v.as_f64().unwrap_or(0.0) as u32)));
+    m.fixed_video = get_bool(o, "fixedVideo").unwrap_or(false);
     // Tizen's MSE accepts >48 kHz AAC and then fails to decode it.
     m.max_audio_sample_rate = match get_num(o, "maxAudioSampleRate") {
         Some(r) if r > 0.0 => Some(r as u32),
@@ -255,14 +257,23 @@ pub struct TizenPlayer {
 
 #[wasm_bindgen]
 impl TizenPlayer {
-    /// `host`: `{ onEvent(json), intercept?(url, kind), resolveKey?(kidHex) }`.
+    /// `host`: `{ onEvent(json), intercept?(url, kind), resolveKey?(kidHex),
+    /// onStage?(name, perfNowMs) }` — `onStage` gets the start-up milestones.
     #[wasm_bindgen(constructor)]
     pub fn new(video: web_sys::HtmlVideoElement, canvas: JsValue, host: JsValue) -> TizenPlayer {
         let canvas = canvas.dyn_into::<web_sys::HtmlCanvasElement>().ok();
         let interceptor: Arc<dyn RequestInterceptor> = Arc::new(JsInterceptor(host.clone()));
         let h = host.clone();
         let events = Box::new(move |ev: MseEvent| {
+            if let MseEvent::Stage(name, ms) = ev {
+                // No formatting on this path (see MseEvent::Stage).
+                if let Some(f) = get_fn(&h, "onStage") {
+                    let _ = f.call2(&h, &JsValue::from_str(name), &JsValue::from_f64(ms));
+                }
+                return;
+            }
             let json = match ev {
+                MseEvent::Stage(..) => unreachable!(),
                 MseEvent::Player(e) => bridge::event_to_json(&e),
                 MseEvent::TracksReady => r#"{"type":"tracks_ready"}"#.to_string(),
                 MseEvent::VideoSize(w, h) => format!(r#"{{"type":"video_size","width":{w},"height":{h}}}"#),
@@ -400,6 +411,31 @@ impl TizenPlayer {
     #[wasm_bindgen(js_name = setSubtitleSafeInsetBottom)]
     pub fn set_subtitle_safe_inset_bottom(&self, px: f64) {
         self.player.set_subtitle_safe_inset_bottom(px.max(0.0) as u32);
+    }
+    /// Add a subtitle file the host has (`text`: WebVTT / SRT / ASS / SSA
+    /// source). `options`: `{ language?, label?, forced?, timeOffsetMs?,
+    /// encoding? }`. Returns `{adapt, repr}` for `selectSubtitle`; call after
+    /// `tracks_ready`.
+    #[wasm_bindgen(js_name = addExternalSubtitleTrack)]
+    pub fn add_external_subtitle_track(&self, text: String, options: JsValue) -> Result<JsValue, JsValue> {
+        let opts = player::ExternalSubtitleOptions {
+            language: get_str(&options, "language"),
+            label: get_str(&options, "label"),
+            encoding: get_str(&options, "encoding"),
+            time_offset_ms: get_num(&options, "timeOffsetMs").unwrap_or(0.0) as i64,
+            forced: get_bool(&options, "forced").unwrap_or(false),
+            ..Default::default()
+        };
+        let (a, r) = self.player.add_external_subtitle(text.as_bytes(), opts).map_err(|e| JsValue::from_str(&e))?;
+        let o = js_sys::Object::new();
+        let _ = Reflect::set(&o, &"adapt".into(), &(a as f64).into());
+        let _ = Reflect::set(&o, &"repr".into(), &(r as f64).into());
+        Ok(o.into())
+    }
+    /// Machine-readable state for test reports (JSON string).
+    #[wasm_bindgen(js_name = debugJson)]
+    pub fn debug_json(&self) -> String {
+        self.player.debug_json()
     }
     #[wasm_bindgen(js_name = debugText)]
     pub fn debug_text(&self) -> String {

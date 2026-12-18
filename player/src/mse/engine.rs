@@ -61,6 +61,10 @@ pub enum MseEvent {
     TracksReady,
     /// The picture size changed (first frame, ABR switch).
     VideoSize(u32, u32),
+    /// A start-up milestone (static name, `perf_now` ms) — reaches the host
+    /// without any string formatting, for diagnosing engines where that
+    /// is in doubt.
+    Stage(&'static str, f64),
 }
 
 /// Start configuration (the bridge `StartConfig` plus the MSE knobs).
@@ -87,6 +91,12 @@ pub struct MseOptions {
     pub dolby_vision: bool,
     /// Play without audio (test knob).
     pub no_audio: bool,
+    /// Starting video representation, as the bridge's `video_pref`:
+    /// `"hdr"` (highest HDR10 rung), `"dv"` (highest Dolby Vision rung),
+    /// or a height (`"1080"`: that rung). `None`: highest ≤720p.
+    pub video_pref: Option<String>,
+    /// Keep the starting representation (ABR off until `select_video_auto`).
+    pub fixed_video: bool,
     /// Audio representations above this sample rate are dropped. Tizen's
     /// MSE reports 96 kHz AAC as supported and then fails to decode it
     /// (MEDIA_ERR_DECODE after ~3 s, measured on a 2019 TV).
@@ -111,6 +121,8 @@ impl Default for MseOptions {
             max_audio_sample_rate: None,
             dolby_vision: false,
             no_audio: false,
+            video_pref: None,
+            fixed_video: false,
         }
     }
 }
@@ -578,15 +590,22 @@ impl MsePlayer {
         self.emit(PlayerEvent::Error { kind, detail });
     }
 
+    fn stage(&self, name: &'static str) {
+        (self.0.events)(MseEvent::Stage(name, now_ms()));
+    }
+
     async fn open(&self, url: &str) -> Result<(), (PlayerErrorKind, String)> {
         let i = &self.0;
+        self.stage("open");
         let manifest = Manifest::new(url.to_string(), &i.http)
             .await
             .map_err(|e| (error_kind_of(e.as_ref(), PlayerErrorKind::ManifestParse), format!("manifest: {e}")))?;
+        self.stage("manifest_fetched");
         let base = base_url(url).map_err(|e| (PlayerErrorKind::ManifestParse, e))?;
         let mut tracks = Tracks::new(base, &manifest.mpd, &manifest.content, &i.http)
             .await
             .map_err(|e| (error_kind_of(e.as_ref(), PlayerErrorKind::ManifestParse), format!("tracks: {e}")))?;
+        self.stage("tracks_parsed");
         if i.shut.get() {
             return Ok(());
         }
@@ -676,12 +695,41 @@ impl MsePlayer {
         }
         // Highest rung at or below 720p; ABR climbs from there (the bridge
         // default: the first segment decides the time to first picture).
-        let video_cur = allowed
-            .iter()
-            .copied()
-            .filter(|&i| reps[i].height <= 720)
-            .max_by_key(|&i| reps[i].height)
-            .unwrap_or(allowed[0]);
+        let pick_pref = |pref: &str| -> Option<usize> {
+            let all = 0..reps.len();
+            match pref {
+                // MPDs often mis-signal colorimetry: fall back to the
+                // highest 10-bit rung, as the bridge's `video_pref` does.
+                "hdr" => all
+                    .clone()
+                    .filter(|&i| reps[i].hdr10 && !reps[i].dolby_vision)
+                    .max_by_key(|&i| (reps[i].height, reps[i].bandwidth))
+                    .or_else(|| all.filter(|&i| reps[i].is_10bit() && !reps[i].dolby_vision).max_by_key(|&i| (reps[i].height, reps[i].bandwidth))),
+                "dv" => all.filter(|&i| reps[i].dolby_vision).max_by_key(|&i| (reps[i].height, reps[i].bandwidth)),
+                h => {
+                    let h: u32 = h.parse().ok()?;
+                    all.filter(|&i| reps[i].height == h && !reps[i].dolby_vision).max_by_key(|&i| reps[i].bandwidth)
+                }
+            }
+        };
+        let preferred = o.video_pref.as_deref().and_then(pick_pref);
+        if let (Some(p), Some(want)) = (o.video_pref.as_deref(), preferred) {
+            log::info!("[mse] video_pref {p:?} → {}x{} {}", reps[want].width, reps[want].height, reps[want].codecs);
+            if !allowed.contains(&want) {
+                allowed.push(want);
+                allowed.sort_by_key(|&i| reps[i].bandwidth);
+            }
+        } else if let Some(p) = o.video_pref.as_deref() {
+            log::warn!("[mse] video_pref {p:?} matches no representation; default start rung");
+        }
+        let video_cur = preferred.unwrap_or_else(|| {
+            allowed
+                .iter()
+                .copied()
+                .filter(|&i| reps[i].height <= 720)
+                .max_by_key(|&i| reps[i].height)
+                .unwrap_or(allowed[0])
+        });
         let surround = o.prefer_surround;
         let codec_ok = move |c: &str| if surround { c == "ec-3" || c == "ac-3" } else { c.starts_with("mp4a") };
         let lang_pick = o.preferred_audio_language.as_deref().and_then(|want| {
@@ -714,7 +762,7 @@ impl MsePlayer {
             audio,
             text
         );
-        Selection { video_adapt: va, video_allowed: allowed, video_cur, abr_auto: true, audio, text }
+        Selection { video_adapt: va, video_allowed: allowed, video_cur, abr_auto: !o.fixed_video, audio, text }
     }
 
     fn current_mimes(&self) -> Option<(String, Option<String>, f64)> {
@@ -774,6 +822,7 @@ impl MsePlayer {
         let opened = once(ms.unchecked_ref(), "sourceopen");
         i.video.set_src(&url);
         opened.await;
+        self.stage("source_open");
         if i.gen.get() != g || i.shut.get() {
             return;
         }
@@ -940,6 +989,7 @@ impl MsePlayer {
         await_promise(Ok(i.video.set_media_keys(Some(&mk))))
             .await
             .map_err(|e| format!("setMediaKeys: {}", js_err(&e)))?;
+        self.stage("media_keys_attached");
         log::info!("[eme] org.w3.clearkey MediaKeys attached ({} video, {} audio types)", videos.len(), audios.len());
         Ok(mk)
     }
@@ -998,6 +1048,7 @@ impl MsePlayer {
         log::info!("[eme] KID {} key statuses {:?}", hex::encode(&kid[..4]), statuses);
         i.eme_kids.borrow_mut().insert(kid);
         i.eme_sessions.borrow_mut().push(session);
+        self.stage("cdm_key_ready");
         log::info!("[eme] key for KID {} handed to the CDM", hex::encode(&kid[..4]));
         Ok(())
     }
@@ -1279,6 +1330,9 @@ impl MsePlayer {
                 l.appended.push_back((s0, s1, len));
                 l.segment = idx as u64;
             });
+            if announced_rep.is_none() {
+                self.stage(if kind == Kind::Video { "first_video_append" } else { "first_audio_append" });
+            }
             if announced_rep != Some(rep_id) {
                 announced_rep = Some(rep_id);
                 self.announce(kind);
@@ -1825,6 +1879,22 @@ impl MsePlayer {
         });
     }
 
+    /// Add a host-supplied subtitle file (WebVTT, SRT, ASS/SSA — the engine's
+    /// sidecar parser, charset detection included) as a text track. Returns
+    /// its `(adapt, repr)` for [`select_subtitle`](Self::select_subtitle).
+    /// Valid once the tracks are known (`TracksReady`).
+    pub fn add_external_subtitle(&self, bytes: &[u8], options: crate::ExternalSubtitleOptions) -> Result<(usize, usize), String> {
+        let parsed = crate::parsers::sidecar::parse(bytes, options.format, options.encoding.as_deref(), options.time_offset_ms)
+            .map_err(|e| e.to_string())?;
+        let mut t = self.0.tracks.borrow_mut();
+        let t = t.as_mut().ok_or("tracks are not known yet (wait for tracks_ready)")?;
+        let id = 0x7fff_0000 - t.text.len() as u32;
+        log::info!("[subs] external track id={id} {:?}: {} cues ({})", parsed.format, parsed.cues.len(), parsed.encoding);
+        let (_, adaptation) = crate::player::text::external_track(id, parsed, &options);
+        t.text.push(adaptation);
+        Ok((t.text.len() - 1, 0))
+    }
+
     pub fn clear_subtitles(&self) {
         let i = &self.0;
         i.text_target.fetch_add(1, Ordering::SeqCst);
@@ -1848,6 +1918,47 @@ impl MsePlayer {
         if let Some(s) = &self.0.subs {
             s.set_safe_bottom(px);
         }
+    }
+
+    /// Machine-readable state for test reports: timeline shift/origin,
+    /// keys given to the CDM, selection, buffer and the last slow cue
+    /// rasterization.
+    pub fn debug_json(&self) -> String {
+        let i = &self.0;
+        let (va, aa) = self.aheads();
+        let (dec, drop) = self.frame_counts();
+        let (vid, vw, vh, vbw, abr, aid) = {
+            let t = i.tracks.borrow();
+            let s = i.sel.borrow();
+            match (t.as_ref(), s.as_ref()) {
+                (Some(t), Some(s)) => {
+                    let v = &t.video[s.video_adapt].representations[s.video_cur];
+                    let a = t.audio.get(s.audio.0).and_then(|a| a.representations.get(s.audio.1)).map(|r| r.id as i64).unwrap_or(-1);
+                    (v.id as i64, v.width, v.height, v.bandwidth, s.abr_auto, a)
+                }
+                _ => (-1, 0, 0, 0, false, -1),
+            }
+        };
+        let bake = i.subs.as_ref().map(|s| s.last_bake_ms.load(Ordering::Relaxed) as f64 / 1000.0).unwrap_or(0.0);
+        let c = i.counters.borrow();
+        format!(
+            r#"{{"mode":"{}","shiftMs":{:.3},"originMs":{:.3},"positionMs":{:.1},"videoRep":{},"videoW":{},"videoH":{},"videoBps":{},"abrAuto":{},"audioRep":{},"bufferVideoMs":{:.0},"bufferAudioMs":{:.0},"bufferedMiB":{:.2},"framesDecoded":{},"framesDropped":{},"bandwidthBps":{},"stalls":{},"retries":{},"cdmKeys":{},"lastSlowCueBakeMs":{:.1}}}"#,
+            if i.opts.borrow().decrypt_in_engine { "engine-decrypt" } else { "eme-clearkey" },
+            i.shift.get() * 1000.0,
+            i.origin_secs.get() * 1000.0,
+            self.position_ms(),
+            vid, vw, vh, vbw, abr, aid,
+            va * 1000.0,
+            aa * 1000.0,
+            self.total_buffered_bytes() as f64 / 1_048_576.0,
+            dec,
+            drop,
+            c.last_bandwidth,
+            c.stall_events,
+            c.pipeline_retries,
+            i.eme_kids.borrow().len(),
+            bake
+        )
     }
 
     /// Debug HUD lines (the MSE subset of the native HUD).

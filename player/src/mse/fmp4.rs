@@ -369,7 +369,7 @@ mod tests {
         // every 4cc that follows a plausible size, crude but enough for asserts
         let mut out = Vec::new();
         for w in data.windows(4) {
-            if w.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-') {
+            if w.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-') {
                 out.push(String::from_utf8_lossy(w).into_owned());
             }
         }
