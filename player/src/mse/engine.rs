@@ -241,6 +241,14 @@ struct Inner {
     eme_sessions: RefCell<Vec<web_sys::MediaKeySession>>,
     last_pos_emit: Cell<f64>,
     last_stats_emit: Cell<f64>,
+    /// Time spent hidden (ms) and when the current hidden period began. A
+    /// TV freezes the page's JS while the app is in the background (18 s+
+    /// measured) and resumes it with the clock jumped: every interval the
+    /// engine measures uses `active_ms`, which leaves those periods out.
+    suspended_ms: Cell<f64>,
+    hidden_at: Cell<Option<f64>>,
+    /// Bumped on every hide: a download that spanned one is no rate sample.
+    suspend_epoch: Cell<u32>,
 }
 
 /// The player handle the shell holds. Cheap to clone.
@@ -518,6 +526,9 @@ impl MsePlayer {
             eme_sessions: RefCell::new(Vec::new()),
             last_pos_emit: Cell::new(0.0),
             last_stats_emit: Cell::new(0.0),
+            suspended_ms: Cell::new(0.0),
+            hidden_at: Cell::new(None),
+            suspend_epoch: Cell::new(0),
         });
         let p = MsePlayer(inner);
         p.stage("ctor_state");
@@ -629,6 +640,29 @@ impl MsePlayer {
     fn error(&self, kind: PlayerErrorKind, detail: String) {
         log::error!("[mse] fatal {kind:?}: {detail}");
         self.emit(PlayerEvent::Error { kind, detail });
+    }
+
+    /// Milliseconds on a clock that stands still while the page is hidden.
+    fn active_ms(&self) -> f64 {
+        let now = now_ms();
+        let hidden_now = self.0.hidden_at.get().map(|t| now - t).unwrap_or(0.0);
+        now - self.0.suspended_ms.get() - hidden_now
+    }
+
+    fn on_visibility(&self, hidden: bool) {
+        let i = &self.0;
+        let now = now_ms();
+        if hidden {
+            if i.hidden_at.get().is_none() {
+                i.hidden_at.set(Some(now));
+                i.suspend_epoch.set(i.suspend_epoch.get().wrapping_add(1));
+                self.stage("hidden");
+            }
+        } else if let Some(t) = i.hidden_at.take() {
+            i.suspended_ms.set(i.suspended_ms.get() + (now - t));
+            self.stage("visible");
+            log::info!("[mse] visible again after {:.1} s hidden (element paused={})", (now - t) / 1000.0, i.video.paused());
+        }
     }
 
     fn stage(&self, name: &'static str) {
@@ -1223,7 +1257,7 @@ impl MsePlayer {
         let target_ms = i.opts.borrow().buffer.max_secs as i64 * 1000;
         let ahead_ms = (ahead_s * 1000.0) as i64;
         let up = reps[want].bandwidth > reps[s.video_cur].bandwidth;
-        let since = now_ms() - i.last_switch_ms.get();
+        let since = self.active_ms() - i.last_switch_ms.get();
         let interval = abr::SWITCH_INTERVAL.as_millis() as f64;
         if up {
             if ahead_ms < abr::upswitch_min_buffer_ms(target_ms) || since < interval {
@@ -1247,7 +1281,7 @@ impl MsePlayer {
             ahead_s
         );
         s.video_cur = want;
-        i.last_switch_ms.set(now_ms());
+        i.last_switch_ms.set(self.active_ms());
     }
 
     /// Segment list etc. of the CURRENT representation of `kind`.
@@ -1331,9 +1365,11 @@ impl MsePlayer {
             }
             let seg = &segs[idx];
             let t0 = now_ms();
+            let epoch0 = i.suspend_epoch.get();
             let Some(bytes) = self.download_retry(seg, g).await? else { return Ok(()) };
             let elapsed = Duration::from_secs_f64(((now_ms() - t0) / 1000.0).max(0.001));
-            if kind == Kind::Video {
+            // A download the page was hidden through measured the freeze.
+            if kind == Kind::Video && i.suspend_epoch.get() == epoch0 && i.hidden_at.get().is_none() {
                 if let Some(bps) = i.abr.borrow_mut().sample(bytes.len(), elapsed) {
                     i.counters.borrow_mut().last_bandwidth = bps;
                 }
@@ -1404,7 +1440,7 @@ impl MsePlayer {
 
     async fn download_retry(&self, seg: &Segment, g: u32) -> Result<Option<bytes::Bytes>, (PlayerErrorKind, String)> {
         let outage_ms = self.0.opts.borrow().buffer.network_outage_secs as f64 * 1000.0;
-        let started = now_ms();
+        let started = self.active_ms();
         let mut delay = 500u64;
         loop {
             match seg.download_bytes(&self.0.http, RequestKind::Segment).await {
@@ -1415,7 +1451,7 @@ impl MsePlayer {
                     // outage: fail at once (`link_unavailable` et al.).
                     let fatal = matches!(kind, PlayerErrorKind::LinkUnavailable | PlayerErrorKind::Interceptor)
                         || matches!(kind, PlayerErrorKind::Http { status } if (400..500).contains(&status) && status != 408 && status != 429);
-                    if fatal || now_ms() - started > outage_ms {
+                    if fatal || self.active_ms() - started > outage_ms {
                         return Err((kind, format!("segment: {e}")));
                     }
                     log::warn!("[mse] segment download failed ({e}); retrying in {delay} ms");
@@ -1540,9 +1576,15 @@ impl MsePlayer {
             }
         });
         let u = up.clone();
+        // Paused / Playing follow the element, whoever drove it: the TV
+        // pauses the element itself when the app goes to the background and
+        // resumes it on return (Home → back), with no call from the host.
         self.listen(&v, "pause", move |_| {
             if let Some(p) = u() {
-                if !p.0.rebuilding.get() && p.0.user_paused.get() {
+                if !p.0.rebuilding.get() && p.0.media.borrow().is_some() {
+                    if !p.0.user_paused.get() {
+                        log::info!("[mse] element paused by the platform (hidden={})", p.0.hidden_at.get().is_some());
+                    }
                     p.emit(PlayerEvent::Paused);
                 }
             }
@@ -1597,6 +1639,15 @@ impl MsePlayer {
                 .unwrap_or_else(|| "media error".into());
             p.error(PlayerErrorKind::Decoder, detail);
         });
+        if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+            let d: EventTarget = doc.clone().unchecked_into();
+            let u = up.clone();
+            self.listen(&d, "visibilitychange", move |_| {
+                if let Some(p) = u() {
+                    p.on_visibility(doc.hidden());
+                }
+            });
+        }
         // A key the CDM was never given (content KID not in the tenc we read).
         let u = up;
         self.listen(&v, "encrypted", move |e| {
@@ -1744,8 +1795,15 @@ impl MsePlayer {
         let _ = i.video.pause();
     }
 
+    /// The element's state once playing (the platform may pause and resume
+    /// it on its own); the host's intent while (re)building.
     pub fn is_paused(&self) -> bool {
-        self.0.user_paused.get()
+        let i = &self.0;
+        if i.media.borrow().is_some() && !i.rebuilding.get() && i.ready_sent.get() {
+            i.video.paused()
+        } else {
+            i.user_paused.get()
+        }
     }
 
     /// Resume so the current position plays `delay_ms` from now.
