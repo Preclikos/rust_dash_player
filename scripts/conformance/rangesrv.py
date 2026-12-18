@@ -8,6 +8,7 @@ all connections: an ABR test bed for a fluctuating connection.
 """
 import os, re, sys, threading, time
 import mimetypes
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 POSITIONAL = [a for a in sys.argv[1:] if not a.startswith("--") and not re.match(r"^\d+:\d+:\d+$", a)]
@@ -40,7 +41,7 @@ class H(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
-        path = os.path.join(ROOT, self.path.lstrip("/").split("?")[0])
+        path = os.path.join(ROOT, urllib.parse.unquote(self.path.lstrip("/").split("?")[0]))
         if not os.path.isfile(path):
             self.send_error(404)
             return

@@ -46,6 +46,12 @@ Every build then runs:
   detaches the old buffer — on 32-bit ARM V8 keeps it alive with stale
   contents) and fails on any other post-ES2017 syntax.
 
+## Not supported: Tizen 4.0 and older
+
+Tizen 4.0 (2018 models, Chromium 56) has no WebAssembly, so the engine
+cannot run there. A wasm2js build would be the route if that is ever
+needed; it is not part of this platform.
+
 ## TV specifics the code relies on
 
 - `memory.grow` copies the whole heap on 32-bit ARM: the build's global
@@ -56,7 +62,8 @@ Every build then runs:
 - Negative timestamps after `timestampOffset` make Chrome drop video up to
   the next keyframe: edit lists are applied with a forward shift.
 - MSE reports 96 kHz AAC as supported and then fails to decode it: pruned
-  on Tizen. Dolby Vision p7/8 plays as its HEVC Main10 base layer.
+  up front when the UA says Tizen, and on any engine a decode error on
+  > 48 kHz audio drops those tracks and playback continues on another. Dolby Vision p7/8 plays as its HEVC Main10 base layer.
 - The platform pauses the `<video>` when the app is hidden and resumes it on
   return, with JS frozen meanwhile; the engine follows the element and its
   timers skip hidden time.

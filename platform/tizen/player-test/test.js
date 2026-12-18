@@ -459,6 +459,16 @@
       }
       await seekLatency(ctx, 'seekAfterAudio', 30000);
     } },
+    { id: 'aac96_recovery', name: '96 kHz AAC with pruning off: decode error recovers onto another track', run: async function (ctx) {
+      startPlayer(stream('auto'), { maxAudioSampleRate: 0 });
+      var first = await waitFor(function (e) { return e.type === 'track_changed' && e.kind === 'audio'; }, 20000);
+      ctx.metric('firstAudio', first ? first.label : null);
+      await sleep(15000);
+      var audio = runEvents.filter(function (x) { return x.e.type === 'track_changed' && x.e.kind === 'audio'; }).map(function (x) { return x.e.label; });
+      ctx.metric('audioTracks', audio);
+      ctx.metric('positionMs', Math.round(player.positionMs()));
+      ctx.check(await waitAdvance(player.positionMs(), 8000) !== null, 'not playing after 15 s');
+    } },
     { id: 'subs_vtt', name: 'Subtitles: forced WebVTT on/off + ExoPlayer placement', run: async function (ctx) {
       startPlayer(stream('auto'), { startPositionMs: 44000 });
       await waitFor(isType('playing'), 20000);

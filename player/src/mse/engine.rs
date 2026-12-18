@@ -1038,11 +1038,17 @@ impl MsePlayer {
     fn play_element(&self) {
         match self.0.video.play() {
             Ok(p) => {
-                let cb = Closure::<dyn FnMut(JsValue)>::new(|e: JsValue| {
-                    log::warn!("[mse] video.play() rejected: {}", js_err(&e));
+                // One logger for the program's lifetime: a closure per call
+                // leaked, and one per player could be called after release
+                // (release interrupts a pending play(), which rejects).
+                thread_local! {
+                    static ON_REJECT: Closure<dyn FnMut(JsValue)> = Closure::new(|e: JsValue| {
+                        log::warn!("[mse] video.play() rejected: {}", js_err(&e));
+                    });
+                }
+                ON_REJECT.with(|cb| {
+                    let _ = p.catch(cb);
                 });
-                let _ = p.catch(&cb);
-                cb.forget();
             }
             Err(e) => log::warn!("[mse] video.play(): {}", js_err(&e)),
         }
@@ -1687,10 +1693,11 @@ impl MsePlayer {
             if p.0.shut.get() || p.0.video.src().is_empty() {
                 return;
             }
-            let detail = p
-                .0
-                .video
-                .error()
+            let err = p.0.video.error();
+            if err.as_ref().is_some_and(|e| e.code() == 3) && p.recover_high_rate_audio() {
+                return;
+            }
+            let detail = err
                 .map(|e| format!("media error {}: {}", e.code(), e.message()))
                 .unwrap_or_else(|| "media error".into());
             p.error(PlayerErrorKind::Decoder, detail);
@@ -1711,6 +1718,50 @@ impl MsePlayer {
             let t = Reflect::get(&e, &"initDataType".into()).ok().and_then(|x| x.as_string()).unwrap_or_default();
             log::debug!("[eme] encrypted event ({t}); {} KIDs given to the CDM", p.0.eme_kids.borrow().len());
         });
+    }
+
+    /// A decode error while audio above 48 kHz plays: some MSE
+    /// implementations (Tizen's) report 96 kHz AAC as supported and then fail
+    /// to decode it, so no capability check can catch it up front. Drop the
+    /// > 48 kHz audio representations and rebuild at the same position on
+    /// another track. `false` when that does not apply (the error is fatal).
+    fn recover_high_rate_audio(&self) -> bool {
+        let i = &self.0;
+        let pos = self.media_time();
+        {
+            let mut t = i.tracks.borrow_mut();
+            let Some(t) = t.as_mut() else { return false };
+            let mut s = i.sel.borrow_mut();
+            let Some(s) = s.as_mut() else { return false };
+            let rate = t.audio.get(s.audio.0).and_then(|a| a.representations.get(s.audio.1)).map(|r| r.audio_sampling_rate);
+            if !rate.is_some_and(|r| r > 48_000) {
+                return false;
+            }
+            for a in &mut t.audio {
+                a.representations.retain(|r| r.audio_sampling_rate == 0 || r.audio_sampling_rate <= 48_000);
+            }
+            t.audio.retain(|a| !a.representations.is_empty());
+            if t.audio.is_empty() {
+                return false;
+            }
+            s.audio = (0, 0);
+            log::warn!(
+                "[mse] decode error on {} Hz audio: dropping > 48 kHz audio, continuing on {} at {:.1} s",
+                rate.unwrap_or(0),
+                t.audio[0].representations[0].codecs,
+                pos
+            );
+        }
+        i.opts.borrow_mut().max_audio_sample_rate = Some(48_000);
+        // Now, not when the rebuild task runs: the feeders' appends fail on
+        // the errored element right away and must read as stale, not fatal.
+        i.gen.set(i.gen.get().wrapping_add(1));
+        i.rebuilding.set(true);
+        (i.events)(MseEvent::TracksReady);
+        self.emit(PlayerEvent::Buffering { reason: BufferingReason::TrackSwitch });
+        let me = self.clone();
+        spawn_local(async move { me.rebuild(pos).await });
+        true
     }
 
     fn buffered_both(&self, t: f64) -> bool {

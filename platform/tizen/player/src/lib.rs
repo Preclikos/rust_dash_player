@@ -212,7 +212,9 @@ fn read_options(o: &JsValue) -> MseOptions {
     m.no_audio = get_bool(o, "noAudio").unwrap_or(false);
     m.video_pref = get(o, "videoPref").map(|v| v.as_string().unwrap_or_else(|| format!("{}", v.as_f64().unwrap_or(0.0) as u32)));
     m.fixed_video = get_bool(o, "fixedVideo").unwrap_or(false);
-    // Tizen's MSE accepts >48 kHz AAC and then fails to decode it.
+    // Tizen's MSE accepts >48 kHz AAC and then fails to decode it. The UA
+    // check only avoids the first failure: the engine also recovers at run
+    // time (drops > 48 kHz audio on a decode error and continues).
     m.max_audio_sample_rate = match get_num(o, "maxAudioSampleRate") {
         Some(r) if r > 0.0 => Some(r as u32),
         Some(_) => None,
