@@ -154,6 +154,34 @@
     return r;
   }
 
+  // Ink present in the bottom 30 % of the subtitle canvas (sparse sample:
+  // cheap enough to poll every animation frame on a TV).
+  function bandInk() {
+    try {
+      var w = canvas.width, h = canvas.height, y0 = Math.floor(h * 0.7);
+      var d = canvas.getContext('2d').getImageData(0, y0, w, h - y0).data;
+      for (var i = 3; i < d.length; i += 4 * 7) { if (d[i] > 200) { return true; } }
+    } catch (e) {}
+    return false;
+  }
+  // From media position `fromMs`, poll each animation frame until the
+  // band's ink is `want`; resolves {pos (media ms), wall (ms)} or null.
+  function inkEdge(fromMs, want, timeoutMs) {
+    return new Promise(function (resolve) {
+      var t0 = null;
+      (function poll() {
+        if (!player) { return resolve(null); }
+        var pos = player.positionMs();
+        if (pos >= fromMs) {
+          if (t0 === null) { t0 = now(); }
+          if (bandInk() === want) { return resolve({ pos: Math.round(pos), wall: now() - t0 }); }
+          if (now() - t0 > timeoutMs) { return resolve(null); }
+        }
+        requestAnimationFrame(poll);
+      })();
+    });
+  }
+
   // Resolves with the ms it took for the clock to advance past `from` +
   // 150 ms, or null after `timeoutMs`.
   function waitAdvance(from, timeoutMs) {
@@ -449,6 +477,31 @@
       player.clearSubtitles();
       await sleep(400);
       ctx.check(ink().count === 0, 'cue still drawn after subtitles off');
+    } },
+    { id: 'subs_latency', name: 'Subtitle display latency vs cue start / end (forced VTT)', run: async function (ctx) {
+      // Cues of the test stream's forced track (ms): 45880-47757, 49300-51219, 57517-58809.
+      var cues = [[45880, 47757], [49300, 51219], [57517, 58809]];
+      startPlayer(stream('auto'), { startPositionMs: 43000 });
+      await waitFor(isType('playing'), 20000);
+      if (!tracks.text.length) { return ctx.skip('no text track'); }
+      player.selectSubtitle(tracks.text[0].adapt, tracks.text[0].repr);
+      var res = [];
+      for (var i = 0; i < cues.length && player; i++) {
+        var on = await inkEdge(cues[i][0] - 600, true, 4000);
+        var off = await inkEdge(cues[i][1] - 600, false, 4000);
+        res.push({
+          cueStartMs: cues[i][0], shownAtMs: on ? on.pos : null, showLatencyMs: on ? Math.round(on.pos - cues[i][0]) : null,
+          cueEndMs: cues[i][1], hiddenAtMs: off ? off.pos : null, hideLatencyMs: off ? Math.round(off.pos - cues[i][1]) : null
+        });
+      }
+      ctx.metric('cues', res);
+      var worst = 0;
+      res.forEach(function (r) {
+        [r.showLatencyMs, r.hideLatencyMs].forEach(function (v) { if (v === null) { worst = Infinity; } else if (Math.abs(v) > worst) { worst = Math.abs(v); } });
+      });
+      ctx.metric('worstAbsLatencyMs', worst === Infinity ? null : worst);
+      // One video frame at 24 fps is 42 ms; the overlay repaints on animation frames.
+      ctx.check(worst <= 150, 'subtitle edge off by ' + worst + ' ms');
     } },
     { id: 'subs_style', name: 'Subtitle style: yellow, 1.3×', run: async function (ctx) {
       startPlayer(stream('auto'), { startPositionMs: 44000 });
