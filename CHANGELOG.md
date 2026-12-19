@@ -19,6 +19,12 @@ pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
   app is in the background is deleted off the main thread; deleting it in
   `surfaceCreated` could block long enough for an ANR.
 
+### iOS
+
+- **Crash reports show player source lines.** The XCFramework carries line
+  tables, so the app's dSYM gives player frames file and line; the shipped
+  app binary is stripped by Xcode as before.
+
 ### All platforms
 
 - **Refusals say why.** A refused licence or manifest request carries the

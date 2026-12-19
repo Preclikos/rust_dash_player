@@ -53,6 +53,9 @@ build_lib() {
     # Without it the simulator slice defaults to the SDK version (e.g. 17.4),
     # which trips `ld` "built for newer 'iOS-simulator' version" warnings when
     # an app links it at 15.0. ($min_flag only reaches bindgen, not codegen.)
+    # Line tables: the app's dSYM then gives player frames file:line in crash
+    # reports. They stay in the dSYM; Xcode strips the shipped app binary.
+    CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
     PKG_CONFIG_PATH="$ffprefix/lib/pkgconfig" \
     PKG_CONFIG_ALLOW_CROSS=1 \
     PKG_CONFIG_ALL_STATIC=1 \
