@@ -169,6 +169,15 @@ impl Default for MseOptions {
     }
 }
 
+/// What the host was last told about the playback state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reported {
+    None,
+    Buffering,
+    Playing,
+    Paused,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Kind {
     Video,
@@ -303,6 +312,8 @@ struct Inner {
     played_since_start: Cell<bool>,
     /// Gap watchdog: element time and when it was last seen moving.
     stuck_at: Cell<(f64, f64)>,
+    reported: Cell<Reported>,
+    last_tick_time: Cell<f64>,
     _live: census::Live,
 }
 
@@ -588,6 +599,8 @@ impl MsePlayer {
             play_from: Cell::new(0.0),
             played_since_start: Cell::new(false),
             stuck_at: Cell::new((-1.0, 0.0)),
+            reported: Cell::new(Reported::None),
+            last_tick_time: Cell::new(-1.0),
             _live: census::Live::new(&census::PLAYERS),
         });
         let p = MsePlayer(inner);
@@ -697,7 +710,31 @@ impl MsePlayer {
     }
 
     fn emit(&self, ev: PlayerEvent) {
+        match &ev {
+            PlayerEvent::Playing => self.0.reported.set(Reported::Playing),
+            PlayerEvent::Paused => self.0.reported.set(Reported::Paused),
+            PlayerEvent::Buffering { .. } => self.0.reported.set(Reported::Buffering),
+            _ => {}
+        }
         (self.0.events)(MseEvent::Player(ev));
+    }
+
+    /// The element plays (its time advances, not paused, enough data) but
+    /// the host was last told something else: report Ready (once) and
+    /// Playing. The element's own events are not guaranteed after a seek
+    /// that never completed (a gap at the start, jumped by `jump_gap`), and
+    /// a host keeps its spinner up until it hears Playing.
+    fn reconcile_playing(&self, t: f64) {
+        let i = &self.0;
+        let moved = (t - i.last_tick_time.replace(t)).abs() > 0.001;
+        if !moved || i.video.paused() || i.video.ready_state() < 3 || i.reported.get() == Reported::Playing {
+            return;
+        }
+        if !i.ready_sent.replace(true) {
+            self.emit(PlayerEvent::Ready { position: Duration::from_secs_f64(self.media_time()) });
+        }
+        log::info!("[mse] element is playing at {t:.2} s without a 'playing' event: reporting it");
+        self.emit(PlayerEvent::Playing);
     }
 
     fn error(&self, kind: PlayerErrorKind, detail: String) {
@@ -1824,6 +1861,9 @@ impl MsePlayer {
         let t = self.media_time();
         let pos_ms = t * 1000.0;
         self.jump_gap();
+        if i.media.borrow().is_some() && !i.rebuilding.get() {
+            self.reconcile_playing(i.video.current_time());
+        }
         if !i.played_since_start.get() && !i.video.paused() && i.video.ready_state() >= 3 && t >= i.play_from.get() + 1.0 {
             i.played_since_start.set(true);
             log::info!("[mse] playing since {:.1} s: ABR enabled", i.play_from.get());

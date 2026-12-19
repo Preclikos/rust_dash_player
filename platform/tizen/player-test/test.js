@@ -491,6 +491,14 @@
       ctx.metric('audioBuffered', d.audioBuffered);
       ctx.metric('elementTime', d.elementTime);
       ctx.check(adv !== null, 'stuck: element time ' + d.elementTime + ', video [' + d.videoBuffered + '] audio [' + d.audioBuffered + ']');
+      // The host must hear the start like any other: ready once, then
+      // playing, and nothing that leaves a spinner up afterwards.
+      var seq = runEvents.filter(function (x) { return /^(ready|playing|paused|buffering)$/.test(x.e.type); })
+        .map(function (x) { return x.e.type + (x.e.reason ? ':' + x.e.reason : ''); });
+      ctx.metric('stateEvents', seq);
+      var readyCount = seq.filter(function (s) { return s === 'ready'; }).length;
+      ctx.check(readyCount === 1, 'ready reported ' + readyCount + ' times');
+      ctx.check(seq.length > 0 && seq[seq.length - 1] === 'playing', 'last state reported is ' + seq[seq.length - 1] + ', not playing');
     } },
     { id: 'subs_vtt', name: 'Subtitles: forced WebVTT on/off + ExoPlayer placement', run: async function (ctx) {
       startPlayer(stream('auto'), { startPositionMs: 44000 });
