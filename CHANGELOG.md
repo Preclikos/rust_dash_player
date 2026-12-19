@@ -3,6 +3,21 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
+## 0.3.19
+
+### All platforms
+
+- **Starting paused works.** A host that starts paused (`startPaused`, e.g.
+  a watch party) now gets the first frame and `ready` and then waits for
+  `play()` / `resumeAfter()`; opening the manifest no longer clears the
+  paused state, so playback no longer started on its own.
+
+### Android example
+
+- **On-device test suite.** "Player tests" in the demo app runs the player
+  scenarios on a device with a checkbox list and a JSON report; it can be
+  started from adb (`--es run all`).
+
 ## 0.3.18
 
 ### Android
