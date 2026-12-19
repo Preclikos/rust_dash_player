@@ -2774,6 +2774,8 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             .unwrap()
             .as_ref()
             .and_then(|a| a.fps());
+        #[cfg(target_os = "android")]
+        crate::decoders::mediacodec::set_content_fps(video_fps.map(|f| f.as_f32()));
         let pending_resume = Arc::clone(&self.pending_resume);
         let pipeline_live = Arc::clone(&self.pipeline_live);
         let abr_switch_at = Arc::clone(&self.abr_switch_at);

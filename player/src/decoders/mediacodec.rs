@@ -137,6 +137,30 @@ static MAX_INSTANCES: std::sync::Mutex<Vec<(String, Option<(String, i32)>)>> = s
 /// [`super::window_clear`].)
 static SLOW_RELEASE_LEARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A direct codec configured with ABR headroom (`max-width`/`max-height`
+/// above the picture) failed to configure or start. A TV decoder that shares
+/// its hardware with the set's own tuner reserves for the maximum size and
+/// can fail for lack of resources (MediaTek TV: `acquireVdecResource ...
+/// not enough`, then `AMediaCodec_start` -> INSUFFICIENT_RESOURCE) where the
+/// picture's own size would fit. From then on this process asks for the
+/// picture size only; an ABR switch to a larger picture rebuilds the codec.
+static ADAPTIVE_HEADROOM_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Content frame rate of the current title (MPD `@frameRate`) in milli-fps;
+/// 0 = unknown. Set per `play()` via [`set_content_fps`].
+static CONTENT_FPS_MILLI: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tell the decoders the content frame rate of the title about to play
+/// (`None` when the MPD does not say). It goes into the codec format as
+/// `frame-rate`: without it a MediaTek TV decoder reserves for 60 fps and
+/// refuses 2160p for lack of resources (`acquireVdecResource ... not
+/// enough`, `AMediaCodec_start` -> INSUFFICIENT_RESOURCE) on a set that
+/// decodes 2160p at the content's real 24 fps fine.
+pub fn set_content_fps(fps: Option<f32>) {
+    let milli = fps.filter(|f| f.is_finite() && *f > 0.0).map_or(0, |f| (f * 1000.0).round() as u32);
+    CONTENT_FPS_MILLI.store(milli, std::sync::atomic::Ordering::Release);
+}
+
 /// Uptime (ms) of the last direct `AMediaCodec_delete` of this process; 0 = none yet.
 static LAST_DIRECT_DELETE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -581,10 +605,40 @@ pub fn retarget_direct_output(window: usize) -> Retarget {
         return Retarget::Failed;
     }
     // Back on a real window: the placeholder has served its purpose.
-    codec.placeholder.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(reader) = codec.placeholder.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        delete_placeholder_off_thread(reader);
+    }
     mark_rendered(window);
     log::info!("[mc-direct] output moved to the new video window");
     Retarget::Moved
+}
+
+/// Delete a retired placeholder reader on a thread of its own.
+///
+/// `AImageReader_delete` stops the reader's looper and waits for its thread
+/// to exit (`ALooper::stop` -> `requestExitAndWait`). The retarget runs on
+/// the host's main thread (`surfaceCreated`), and on a slow box that wait
+/// has lasted long enough for an ANR.
+fn delete_placeholder_off_thread(reader: ImageReader) {
+    // Held only to be dropped on the other thread.
+    struct Retired(#[allow(dead_code)] ImageReader);
+    // SAFETY: the codec no longer renders into this reader (its output was
+    // moved to the host window under call_lock) and nothing else refers to
+    // it; an AImageReader may be deleted from any thread.
+    unsafe impl Send for Retired {}
+    let retired = Retired(reader);
+    // If the thread cannot be started, the closure (and the reader) is
+    // dropped right here, as before.
+    if let Err(e) = std::thread::Builder::new()
+        .name("mc-placeholder".into())
+        .spawn(move || {
+            let t = std::time::Instant::now();
+            drop(retired);
+            log::info!("[mc-direct] placeholder deleted in {} ms", t.elapsed().as_millis());
+        })
+    {
+        log::warn!("[mc-direct] placeholder delete thread: {e}; deleted inline");
+    }
 }
 
 /// The host's video Surface is going away: move the live codec onto a
@@ -892,6 +946,22 @@ impl MediaCodecDecoder {
             release(codec, out);
             Some(name)
         }
+    }
+
+    /// A direct configure/start just failed. If it asked for ABR headroom,
+    /// remember to ask for the picture size only from now on (see
+    /// [`ADAPTIVE_HEADROOM_REFUSED`]); returns a note for the error text.
+    fn refuse_headroom(&self, width: u32, height: u32) -> String {
+        if self.max_size == (width, height) {
+            return String::new();
+        }
+        if !ADAPTIVE_HEADROOM_REFUSED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            log::warn!(
+                "[mc-direct] configured for {}x{} headroom and failed; asking for the picture size only from now on",
+                self.max_size.0, self.max_size.1
+            );
+        }
+        format!(" (asked for {}x{} headroom; next try without)", self.max_size.0, self.max_size.1)
     }
 
     /// Whether codec `name` supports `adaptive-playback` for `mime`, and
@@ -1315,7 +1385,11 @@ impl MediaCodecDecoder {
             // In-place ABR switches: configure for the ladder's largest
             // picture where the codec can change resolution in place
             // (adaptive playback), so a switch keeps this codec.
-            let want_max = (params.max_width.max(params.width), params.max_height.max(params.height));
+            let want_max = if ADAPTIVE_HEADROOM_REFUSED.load(std::sync::atomic::Ordering::Acquire) {
+                (params.width, params.height)
+            } else {
+                (params.max_width.max(params.width), params.max_height.max(params.height))
+            };
             let (adaptive, max_ok) = match Self::codec_name(codec) {
                 Some(name) => {
                     let (a, ok) = Self::adaptive_support(&name, mime, want_max);
@@ -1350,6 +1424,10 @@ impl MediaCodecDecoder {
                 c"max-input-size".as_ptr(),
                 max_input_size(self.max_size.0, self.max_size.1),
             );
+            let fps_milli = CONTENT_FPS_MILLI.load(std::sync::atomic::Ordering::Acquire);
+            if fps_milli > 0 {
+                ndk_sys::AMediaFormat_setFloat(format, c"frame-rate".as_ptr(), fps_milli as f32 / 1000.0);
+            }
             self.truncation_warned = false;
             if mime == "video/dolby-vision" {
                 // MediaCodecInfo.CodecProfileLevel DolbyVisionProfile*
@@ -1442,7 +1520,12 @@ impl MediaCodecDecoder {
                 LAST_DIRECT_DELETE_MS.store(uptime_ms(), std::sync::atomic::Ordering::Release);
                 // No SharedDirectCodec will be created to release the gate.
                 DIRECT_WINDOW_BUSY.store(false, std::sync::atomic::Ordering::Release);
-                return Err(format!("AMediaCodec_configure(direct): {:?}", st).into());
+                return Err(format!(
+                    "AMediaCodec_configure(direct): {:?}{}",
+                    st,
+                    self.refuse_headroom(params.width, params.height)
+                )
+                .into());
             }
             let st = ndk_sys::AMediaCodec_start(codec);
             if st != ndk_sys::media_status_t::AMEDIA_OK {
@@ -1450,7 +1533,12 @@ impl MediaCodecDecoder {
                 OPEN_DIRECT_CODECS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 LAST_DIRECT_DELETE_MS.store(uptime_ms(), std::sync::atomic::Ordering::Release);
                 DIRECT_WINDOW_BUSY.store(false, std::sync::atomic::Ordering::Release);
-                return Err(format!("AMediaCodec_start(direct): {:?}", st).into());
+                return Err(format!(
+                    "AMediaCodec_start(direct): {:?}{}",
+                    st,
+                    self.refuse_headroom(params.width, params.height)
+                )
+                .into());
             }
 
             mark_rendered(self.direct_window);
@@ -1475,12 +1563,13 @@ impl MediaCodecDecoder {
         self.direct_mime = if mime == "video/dolby-vision" { "video/dolby-vision" } else { "video/hevc" };
         self.dovi_profile = params.dovi_profile;
         log::info!(
-            "MediaCodecDecoder: configured {} DIRECT to video surface, {}x{} (max {}x{})",
+            "MediaCodecDecoder: configured {} DIRECT to video surface, {}x{} (max {}x{}, frame-rate {:.3})",
             mime,
             params.width,
             params.height,
             self.max_size.0,
-            self.max_size.1
+            self.max_size.1,
+            CONTENT_FPS_MILLI.load(std::sync::atomic::Ordering::Acquire) as f32 / 1000.0
         );
         Ok(())
     }
