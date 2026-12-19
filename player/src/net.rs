@@ -518,9 +518,20 @@ impl HttpClient {
                         Err(e) => Attempt::Retry(network_error(format!("body read: {e}"))),
                     }
                 } else {
+                    // A licence or manifest endpoint says why it refused in
+                    // the body ("only protocol v2", "1..N kids", a
+                    // ProblemDetails): keep the start of it. Segment
+                    // bodies are media, never worth reading.
+                    let why = match (kind, &body) {
+                        (RequestKind::License | RequestKind::Manifest, Ok(b)) if !b.is_empty() => {
+                            let text = String::from_utf8_lossy(&b[..b.len().min(300)]).replace(['\n', '\r'], " ");
+                            format!(": {}", text.trim())
+                        }
+                        _ => String::new(),
+                    };
                     let refused = Box::new(RequestError::new(
                         PlayerErrorKind::Http { status: status.as_u16() },
-                        format!("http {}", status.as_u16()),
+                        format!("http {}{}", status.as_u16(), why),
                     ));
                     if is_retryable_status(status) {
                         Attempt::Retry(refused)
@@ -553,11 +564,14 @@ impl HttpClient {
             let f = crate::net_balance::global().send_full(req.build()?).await?;
             return Ok((f.status, Ok(f.body)));
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = kind;
         let resp = req.send().await?;
         let status = resp.status();
         if !status.is_success() {
+            // Licence / manifest refusals explain themselves in the body
+            // (see send_one); a refused segment's body is not read.
+            if matches!(kind, RequestKind::Manifest | RequestKind::License) {
+                return Ok((status, resp.bytes().await));
+            }
             return Ok((status, Ok(Bytes::new())));
         }
         #[cfg(not(target_arch = "wasm32"))]

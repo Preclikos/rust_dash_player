@@ -6,6 +6,15 @@
 (function (g) {
   'use strict';
   var BASE = g.RP_BASE || '';
+  // ?shellhook=1 (desktop only): install a fetch wrapper like the Tizen
+  // shell's gate hook, to check that requests survive being re-wrapped.
+  if (/[?&]shellhook=1/.test(location.search) && g.fetch) {
+    var origFetch = g.fetch;
+    g.fetch = function (input, init) {
+      if (input && input.url) { return origFetch.call(this, new Request(input.url, input), init); }
+      return origFetch.apply(this, arguments);
+    };
+  }
   var REPORT_SCHEMA = 1;
   var q = {};
   (location.search || '').replace(/^\?/, '').split('&').forEach(function (kv) {
