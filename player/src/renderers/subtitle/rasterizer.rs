@@ -408,9 +408,10 @@ mod tests {
         let roboto = Arc::new(default_font().expect("embedded primary font"));
         let dejavu = Arc::new(LazyFont::loaded(fallback_font().expect("embedded fallback font")));
         assert_eq!(roboto.lookup_glyph_index('\u{266A}'), 0, "Roboto lacks U+266A");
-        assert_ne!(dejavu.lookup_glyph_index('\u{266A}'), 0, "DejaVu carries U+266A");
+        let dejavu_face = dejavu.get().expect("fallback face");
+        assert_ne!(dejavu_face.lookup_glyph_index('\u{266A}'), 0, "DejaVu carries U+266A");
         let set = FontSet { primary: Arc::clone(&roboto), fallback: Some(Arc::clone(&dejavu)) };
-        assert!(std::ptr::eq(set.for_char('\u{266A}'), &*dejavu));
+        assert!(std::ptr::eq(set.for_char('\u{266A}'), dejavu_face));
         // A glyph both have stays on the primary — Czech diacritics included.
         for ch in ['a', '\u{011B}', '\u{0159}', '\u{016F}'] {
             assert!(std::ptr::eq(set.for_char(ch), &*set.primary), "{ch:?} should come from Roboto");
