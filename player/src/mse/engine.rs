@@ -318,6 +318,12 @@ struct Inner {
     stuck_at: Cell<(f64, f64)>,
     reported: Cell<Reported>,
     last_tick_time: Cell<f64>,
+    /// Element time of a seek that left the buffer and has no data yet:
+    /// until the new position is buffered, a moving `currentTime` is the old
+    /// position settling, not playback.
+    seek_pending: Cell<Option<f64>>,
+    /// Element time the last such seek asked for (kept after the data came).
+    seek_target: Cell<Option<f64>>,
     _live: census::Live,
 }
 
@@ -605,6 +611,8 @@ impl MsePlayer {
             stuck_at: Cell::new((-1.0, 0.0)),
             reported: Cell::new(Reported::None),
             last_tick_time: Cell::new(-1.0),
+            seek_pending: Cell::new(None),
+            seek_target: Cell::new(None),
             _live: census::Live::new(&census::PLAYERS),
         });
         let p = MsePlayer(inner);
@@ -735,9 +743,22 @@ impl MsePlayer {
     fn reconcile_playing(&self, t: f64) {
         let i = &self.0;
         let moved = (t - i.last_tick_time.replace(t)).abs() > 0.001;
-        if !moved || i.video.paused() || i.video.ready_state() < 3 || i.reported.get() == Reported::Playing {
+        if let Some(target) = i.seek_pending.get() {
+            // Ignore time moves until data for the new position is appended.
+            if !self.buffered_both(target) {
+                return;
+            }
+            i.seek_pending.set(None);
+        }
+        // After a seek the element counts as playing once its time has
+        // advanced past the target, even at readyState 2 (some TVs never
+        // raise it while playing); otherwise readyState >= 3 as usual.
+        let past_target = i.seek_target.get().is_some_and(|s| t > s + 0.25);
+        let enough = i.video.ready_state() >= 3 || (past_target && i.video.ready_state() >= 2);
+        if !moved || i.video.paused() || !enough || i.reported.get() == Reported::Playing {
             return;
         }
+        i.seek_target.set(None);
         if !i.ready_sent.replace(true) {
             self.emit(PlayerEvent::Ready { position: Duration::from_secs_f64(self.media_time()) });
         }
@@ -1767,8 +1788,12 @@ impl MsePlayer {
             if !p.buffered_both(t) {
                 let m = p.media_time();
                 log::info!("[mse] seek to {m:.3}s outside the buffer → refeed");
+                p.0.seek_pending.set(Some(t));
+                p.0.seek_target.set(Some(t));
                 let me = p.clone();
                 spawn_local(async move { me.refeed(m).await });
+            } else {
+                p.0.seek_pending.set(None);
             }
         });
         let u = up.clone();
