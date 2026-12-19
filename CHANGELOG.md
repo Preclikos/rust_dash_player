@@ -3,6 +3,38 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
+## 0.3.18
+
+### Android
+
+- **2160p on MediaTek TVs.** The decoder is told the content frame rate
+  (MPD `@frameRate`). Without it a MediaTek TV decoder reserved for 60 fps and
+  refused 2160p for lack of resources, so 2160p titles failed to start on sets
+  that decode them fine at 24 fps.
+- **Decoder headroom fallback.** When a decoder configured with headroom for
+  the largest rung of the ladder fails to configure or start, the next build
+  asks for the picture's own size; a switch to a larger rung then builds a new
+  decoder.
+- **No ANR on returning to the app.** The placeholder surface used while the
+  app is in the background is deleted off the main thread; deleting it in
+  `surfaceCreated` could block long enough for an ANR.
+
+### All platforms
+
+- **Refusals say why.** A refused licence or manifest request carries the
+  first 300 characters of the server's response in the error
+  (`http 401: {...}`); licence errors also state the size and type of the
+  request that was sent.
+
+### Tizen (new)
+
+- **MSE + EME player for Samsung Tizen TVs** (`platform/tizen`, Chromium
+  56-63): the engine keeps manifest, link resolution, licence, ABR, buffering
+  and subtitles and appends the original fMP4 to MSE; the TV decrypts through
+  EME ClearKey, decodes and keeps A/V in sync. ASS rendering runs in a Worker.
+  Includes an on-device test app and a toolchain self-test. Not published as a
+  package yet.
+
 ## 0.3.17
 
 ### Windows
