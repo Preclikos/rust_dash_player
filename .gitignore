@@ -36,3 +36,6 @@ platform/web/pkg/
 
 # Tizen MSE player build output (platform/tizen/player/build.ps1)
 platform/tizen/player-dist/
+
+# On-device test suite config (secrets); the committed template is test-config.example.json
+examples/android/test-config.json

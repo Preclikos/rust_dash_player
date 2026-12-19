@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Leanback launcher banner for the "Player tests" entry (320x180 dp). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+    <path android:fillColor="#FF1B2030" android:pathData="M0,0h320v180h-320z"/>
+    <path android:fillColor="#FF5A8CFF" android:pathData="M130,50L130,130L196,90z"/>
+    <path android:fillColor="#FF5ADC6E" android:pathData="M40,150h240v8h-240z"/>
+</vector>

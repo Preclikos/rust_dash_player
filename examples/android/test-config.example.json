@@ -1,0 +1,23 @@
+{
+  "_comment": "Copy to test-config.json and push to the app's external files dir: adb push test-config.json /sdcard/Android/data/io.github.preclikos.rustplayer.demo/files/. All keys are optional; a test whose input is missing SKIPS with a reason. The real file is git-ignored.",
+
+  "streams": {
+    "_comment": "main (optional) replaces the public test stream; audio3: a manifest with several audio tracks (scripts/conformance asset served by rangesrv.py); late: a manifest whose audio starts ~1 s late.",
+    "audio3": "http://<dev-pc>:8000/manifest.mpd",
+    "late": "http://<dev-pc>:8000/manifest-late.mpd"
+  },
+
+  "ass": [
+    { "label": "episode with ASS typesetting", "url": "http://<dev-pc>:8000/ass/manifest.mpd" }
+  ],
+
+  "clearKeys": {
+    "<kid hex, 32 chars>": "<key hex, 32 chars>"
+  },
+
+  "licence": {
+    "url": "http://<dev-pc>:8090/licence/wrapped",
+    "secret": "<the PUBLIC dev secret printed by scripts/wrapped_licence_mock.py>",
+    "secretId": "dev"
+  }
+}
