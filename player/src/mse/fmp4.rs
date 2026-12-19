@@ -463,6 +463,31 @@ mod tests {
     }
 
     #[test]
+    fn clear_media_keeps_every_offset_and_the_payload() {
+        // moof with a trun whose data_offset points into the mdat: the
+        // rewrite must not move a single byte.
+        let trun = full(b"trun", 0, &[&[0, 0, 1, 1][..], &0u32.to_be_bytes(), &0u32.to_be_bytes()].concat());
+        let traf = bx(b"traf", &[full(b"tfhd", 0, &[0, 0, 0, 1]), trun, full(b"senc", 0, &[0; 12]), full(b"saiz", 0, &[0; 5]), full(b"saio", 0, &[0; 8])].concat());
+        let moof = bx(b"moof", &[full(b"mfhd", 0, &[0, 0, 0, 1]), traf].concat());
+        let mut seg = [moof.clone(), bx(b"mdat", &[0x5A; 32])].concat();
+        let n = clear_media(&mut seg);
+        assert_eq!(n, 3);
+        assert_eq!(seg.len(), moof.len() + 40);
+        // top-level boxes still tile the buffer exactly
+        let tops = children(&seg, 0, seg.len());
+        assert_eq!(tops.iter().map(|t| t.2).sum::<usize>(), seg.len());
+        assert_eq!(&tops[0].3, b"moof");
+        assert_eq!(&tops[1].3, b"mdat");
+        // the traf's children still tile it too (renamed boxes keep sizes)
+        let m = &tops[0];
+        let traf = children(&seg, m.0 + m.1, m.0 + m.2).into_iter().find(|c| &c.3 == b"traf").unwrap();
+        let kids = children(&seg, traf.0 + traf.1, traf.0 + traf.2);
+        assert_eq!(kids.iter().map(|k| k.2).sum::<usize>(), traf.2 - traf.1);
+        assert_eq!(kids.iter().filter(|k| &k.3 == b"free").count(), 3);
+        assert_eq!(&seg[seg.len() - 32..], &[0x5A; 32]);
+    }
+
+    #[test]
     fn malformed_sizes_do_not_panic() {
         let mut junk = vec![0, 0, 0, 200, b'm', b'o', b'o', b'f', 1, 2, 3];
         assert_eq!(clear_media(&mut junk), 0);

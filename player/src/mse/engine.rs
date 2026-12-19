@@ -110,6 +110,10 @@ pub enum MseEvent {
     Stage(&'static str, f64),
 }
 
+/// Media always kept behind the playhead, whatever the host asks: two 6 s
+/// segments, so removal never touches the GOP being decoded.
+const MIN_BACK_BUFFER_SECS: f64 = 12.0;
+
 /// Start configuration (the bridge `StartConfig` plus the MSE knobs).
 #[derive(Clone)]
 pub struct MseOptions {
@@ -669,6 +673,10 @@ impl MsePlayer {
     pub fn start(&self, manifest_url: String, opts: MseOptions) {
         self.stage("start_enter");
         self.0.user_paused.set(opts.start_paused);
+        log::info!(
+            "[mse] protected content: {}",
+            if opts.decrypt_in_engine { "decrypt in player (clear fMP4, no EME)" } else { "browser ClearKey CDM (EME)" }
+        );
         *self.0.opts.borrow_mut() = opts;
         let me = self.clone();
         self.stage("start_spawned");
@@ -1593,7 +1601,7 @@ impl MsePlayer {
                 Err(e) if is_quota(&e) && quota_hits < 30 => {
                     quota_hits += 1;
                     log::warn!("[mse] {} QuotaExceeded ({} KiB); evicting and waiting", kind.label(), data.len() / 1024);
-                    self.evict_hard(sb).await;
+                    self.evict_hard(kind, sb).await;
                     crate::rt::sleep(Duration::from_millis(500)).await;
                 }
                 Err(e) => {
@@ -1610,30 +1618,60 @@ impl MsePlayer {
         }
     }
 
-    /// Drop media further than the back buffer behind the playhead.
-    async fn evict(&self, kind: Kind, sb: &SourceBuffer) {
-        let back = self.0.opts.borrow().back_buffer_secs;
-        let t = self.0.video.current_time();
-        let Some(start) = sb.buffered().ok().as_ref().and_then(first_start) else { return };
-        let cut = t - back;
-        if cut - start > 2.0 {
-            idle(sb).await;
-            if remove(sb, 0.0, cut).await.is_ok() {
-                let cut_media = cut - self.0.shift.get();
-                self.with_lane(kind, |l| {
-                    while l.appended.front().is_some_and(|x| x.1 <= cut_media) {
-                        l.appended.pop_front();
-                    }
-                });
+    /// Element-time end of the newest appended segment of `kind` that ends at
+    /// or before `limit` (element seconds): a segment boundary, where the
+    /// next segment starts on an IDR.
+    fn boundary_before(&self, kind: Kind, limit: f64) -> Option<f64> {
+        let shift = self.0.shift.get();
+        let m = self.0.media.borrow();
+        let m = m.as_ref()?;
+        let lane = if kind == Kind::Video { &m.video } else { m.audio.as_ref()? };
+        lane.appended.iter().map(|x| x.1 + shift).filter(|&b| b <= limit).fold(None, |a: Option<f64>, b| Some(a.map_or(b, |a| a.max(b))))
+    }
+
+    /// `SourceBuffer.remove(0, boundary)` for a segment boundary. The UA must
+    /// also drop every frame that depends on what it removed, up to the next
+    /// random access point; cutting mid-GOP near the playhead made Samsung's
+    /// implementation lose or corrupt references of frames still being
+    /// decoded. A boundary is an IDR, so the cut stops 0.5 s short of it:
+    /// the dependents it drags along are the tail of the segment before.
+    async fn remove_before_boundary(&self, kind: Kind, sb: &SourceBuffer, boundary: f64) -> bool {
+        let Some(start) = sb.buffered().ok().as_ref().and_then(first_start) else { return false };
+        let cut = boundary - 0.5;
+        if cut - start < 1.0 {
+            return false;
+        }
+        idle(sb).await;
+        if remove(sb, 0.0, cut).await.is_err() {
+            return false;
+        }
+        let cut_media = boundary - self.0.shift.get();
+        self.with_lane(kind, |l| {
+            while l.appended.front().is_some_and(|x| x.1 <= cut_media + 1e-6) {
+                l.appended.pop_front();
             }
+        });
+        true
+    }
+
+    /// Drop whole segments far behind the playhead (never mid-GOP, never
+    /// closer than [`MIN_BACK_BUFFER_SECS`]). Runs after every append but only
+    /// acts once a full segment has fallen out of the window.
+    async fn evict(&self, kind: Kind, sb: &SourceBuffer) {
+        let back = self.0.opts.borrow().back_buffer_secs.max(MIN_BACK_BUFFER_SECS);
+        let t = self.0.video.current_time();
+        if let Some(b) = self.boundary_before(kind, t - back) {
+            self.remove_before_boundary(kind, sb, b).await;
         }
     }
 
-    /// Out of quota: keep only a second behind the playhead.
-    async fn evict_hard(&self, sb: &SourceBuffer) {
+    /// Out of quota: free whole segments, keeping at least the segment under
+    /// the playhead plus the one before it.
+    async fn evict_hard(&self, kind: Kind, sb: &SourceBuffer) {
         let t = self.0.video.current_time();
-        idle(sb).await;
-        let _ = remove(sb, 0.0, (t - 1.0).max(0.0)).await;
+        if let Some(b) = self.boundary_before(kind, t - 1.0) {
+            self.remove_before_boundary(kind, sb, b).await;
+        }
     }
 
     async fn maybe_end_of_stream(&self, g: u32) {
