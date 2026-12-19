@@ -55,6 +55,25 @@ for (const a of audio) {
   ff([...src, ...a.args, ...fragAudio, join(out, a.file)]);
 }
 
+// Add `secs` to every tfdt and to the sidx earliest_presentation_time, in
+// the track's timescale (from mdhd), in place.
+function shiftTimes(file, secs) {
+  const b = readFileSync(file);
+  const find = (type, from) => b.indexOf(Buffer.from(type, 'latin1'), from);
+  const mdhd = find('mdhd', 0);
+  const ts = b[mdhd + 4] === 1 ? b.readUInt32BE(mdhd + 4 + 4 + 16) : b.readUInt32BE(mdhd + 4 + 4 + 8);
+  const delta = BigInt(Math.round(secs * ts));
+  const bump = (at, v1) => {
+    if (v1) { b.writeBigUInt64BE(b.readBigUInt64BE(at) + delta, at); } else { b.writeUInt32BE(Number(BigInt(b.readUInt32BE(at)) + delta), at); }
+  };
+  const sidx = find('sidx', 0);
+  if (sidx > 0) { bump(sidx + 4 + 4 + 8, b[sidx + 4] === 1); } // after version/flags, reference_ID, timescale
+  let n = 0;
+  for (let p = find('tfdt', 0); p > 0; p = find('tfdt', p + 4)) { bump(p + 8, b[p + 4] === 1); n++; }
+  writeFileSync(file, b);
+  console.log(`${file}: +${secs} s (${delta} ticks at ${ts}) on sidx and ${n} tfdt`);
+}
+
 // Byte ranges: init = ftyp+moov, index = the sidx.
 function ranges(file) {
   const b = readFileSync(join(out, file));
@@ -104,4 +123,27 @@ ${rep(id++, `bandwidth="${a.kbps * 1000}" codecs="${a.codecs}" audioSamplingRate
 </MPD>
 `;
 writeFileSync(join(out, 'manifest.mpd'), mpd);
+
+// manifest-late.mpd: the same video with an AAC track whose timestamps start
+// 1 s late (real content does this) — the player must jump the start gap.
+// Shifted where real content has it: every fragment's decode time (tfdt)
+// and the sidx's earliest presentation time move 1 s later. (ffmpeg's
+// -output_ts_offset writes an empty edit instead, which players ignore.)
+ff([...sine, '-af', beep, '-c:a', 'aac', '-b:a', '128k', '-ac', '2', ...fragAudio, join(out, 'aac_late.mp4')]);
+shiftTimes(join(out, 'aac_late.mp4'), 1.0);
+id = 0;
+const late = `<?xml version="1.0" encoding="UTF-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" type="static" minBufferTime="PT2S" mediaPresentationDuration="PT60S">
+  <Period id="0">
+    <AdaptationSet id="0" contentType="video" mimeType="video/mp4" frameRate="24" subsegmentAlignment="true">
+${video.map((v) => rep(id++, `bandwidth="${v.kbps * 1000}" codecs="${hevcCodec(v.file)}" width="${v.w}" height="${v.h}" sar="1:1"`, v.file)).join('\n')}
+    </AdaptationSet>
+    <AdaptationSet id="1" contentType="audio" mimeType="audio/mp4" lang="en" subsegmentAlignment="true">
+      <AudioChannelConfiguration schemeIdUri="urn:mpeg:dash:23003:3:audio_channel_configuration:2011" value="2"/>
+${rep(id++, 'bandwidth="128000" codecs="mp4a.40.2" audioSamplingRate="48000"', 'aac_late.mp4')}
+    </AdaptationSet>
+  </Period>
+</MPD>
+`;
+writeFileSync(join(out, 'manifest-late.mpd'), late);
 console.log('wrote', join(out, 'manifest.mpd'));

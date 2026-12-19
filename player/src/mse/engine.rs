@@ -295,6 +295,14 @@ struct Inner {
     hidden_at: Cell<Option<f64>>,
     /// Bumped on every hide: a download that spanned one is no rate sample.
     suspend_epoch: Cell<u32>,
+    /// Media position playback (re)started from (start, rebuild, seek) and
+    /// whether the element has since played 1 s past it. ABR waits for that:
+    /// a rung switch — a new init segment — appended before the first frame
+    /// has been seen to leave Tizen's MSE at readyState 1 for good.
+    play_from: Cell<f64>,
+    played_since_start: Cell<bool>,
+    /// Gap watchdog: element time and when it was last seen moving.
+    stuck_at: Cell<(f64, f64)>,
     _live: census::Live,
 }
 
@@ -577,6 +585,9 @@ impl MsePlayer {
             suspended_ms: Cell::new(0.0),
             hidden_at: Cell::new(None),
             suspend_epoch: Cell::new(0),
+            play_from: Cell::new(0.0),
+            played_since_start: Cell::new(false),
+            stuck_at: Cell::new((-1.0, 0.0)),
             _live: census::Live::new(&census::PLAYERS),
         });
         let p = MsePlayer(inner);
@@ -1019,6 +1030,8 @@ impl MsePlayer {
     }
 
     fn spawn_feeders(&self, g: u32, position: f64) {
+        self.0.play_from.set(position);
+        self.0.played_since_start.set(false);
         for kind in [Kind::Video, Kind::Audio] {
             if self.lane_sb(kind).is_none() {
                 continue;
@@ -1301,6 +1314,9 @@ impl MsePlayer {
         let Some(s) = s.as_mut() else { return };
         if !s.abr_auto {
             return;
+        }
+        if !i.played_since_start.get() {
+            return; // see Inner::play_from
         }
         let reps = &t.video[s.video_adapt].representations;
         let bws: Vec<u64> = s.video_allowed.iter().map(|&k| reps[k].bandwidth).collect();
@@ -1807,6 +1823,11 @@ impl MsePlayer {
         let i = &self.0;
         let t = self.media_time();
         let pos_ms = t * 1000.0;
+        self.jump_gap();
+        if !i.played_since_start.get() && !i.video.paused() && i.video.ready_state() >= 3 && t >= i.play_from.get() + 1.0 {
+            i.played_since_start.set(true);
+            log::info!("[mse] playing since {:.1} s: ABR enabled", i.play_from.get());
+        }
         i.position_ms.store(pos_ms as u64, Ordering::Relaxed);
         let (w, h) = (i.video.video_width(), i.video.video_height());
         if w > 0 && h > 0 && i.picture.get() != (w, h) {
@@ -1838,6 +1859,67 @@ impl MsePlayer {
             i.last_stats_emit.set(now);
             self.emit(self.stats_event());
         }
+    }
+
+    /// Gap jumping (as Shaka does): when the element has not moved for
+    /// 300 ms, is not seeking and its time is outside every buffered range
+    /// while the next range starts within 3 s, jump into that range. Real
+    /// content does not always start at 0 in both tracks (a track starting
+    /// a second late leaves the intersection of the two buffered from 1.1 s
+    /// with the element waiting at 0.08 forever), and splices can leave
+    /// small holes.
+    fn jump_gap(&self) {
+        let i = &self.0;
+        // Not skipped while `seeking`: a seek into a gap never completes, so
+        // the element stays "seeking" exactly when a jump is needed (the
+        // start of real content: buffered from 1.1 s, element waiting at 0.08).
+        if i.media.borrow().is_none() || i.rebuilding.get() {
+            return;
+        }
+        let ct = i.video.current_time();
+        let now = now_ms();
+        let (last, since) = i.stuck_at.get();
+        if (ct - last).abs() > 0.001 {
+            i.stuck_at.set((ct, now));
+            return;
+        }
+        if now - since < 300.0 || i.video.ready_state() >= 3 {
+            return;
+        }
+        let ranges = i.video.buffered();
+        let mut next = None;
+        for k in 0..ranges.length() {
+            let (Ok(s), Ok(e)) = (ranges.start(k), ranges.end(k)) else { continue };
+            if ct >= s && ct < e - 0.05 {
+                return; // inside a range: waiting for data, not a gap
+            }
+            if s > ct && s - ct <= 3.0 {
+                next = Some(s);
+                break;
+            }
+        }
+        if let Some(s) = next {
+            let to = s + 0.01;
+            log::info!("[mse] gap jump {ct:.3} → {to:.3} s");
+            i.stuck_at.set((to, now));
+            i.own_seek.set(Some(to));
+            i.video.set_current_time(to);
+        }
+    }
+
+    /// `start-end start-end …` of a SourceBuffer (debug).
+    fn ranges_text(sb: &SourceBuffer) -> String {
+        let Ok(r) = sb.buffered() else { return String::new() };
+        (0..r.length())
+            .filter_map(|k| Some(format!("{:.2}-{:.2}", r.start(k).ok()?, r.end(k).ok()?)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn buffered_text(&self) -> (String, String) {
+        let m = self.0.media.borrow();
+        let Some(m) = m.as_ref() else { return (String::new(), String::new()) };
+        (Self::ranges_text(&m.video.sb), m.audio.as_ref().map(|a| Self::ranges_text(&a.sb)).unwrap_or_default())
     }
 
     fn aheads(&self) -> (f64, f64) {
@@ -2165,10 +2247,11 @@ impl MsePlayer {
                 _ => (-1, 0, 0, 0, false, -1),
             }
         };
+        let (vb, ab) = self.buffered_text();
         let bake = self.subs_if_built().map(|s| s.last_bake_ms.load(Ordering::Relaxed) as f64 / 1000.0).unwrap_or(0.0);
         let c = i.counters.borrow();
         format!(
-            r#"{{"mode":"{}","shiftMs":{:.3},"originMs":{:.3},"positionMs":{:.1},"videoRep":{},"videoW":{},"videoH":{},"videoBps":{},"abrAuto":{},"audioRep":{},"bufferVideoMs":{:.0},"bufferAudioMs":{:.0},"bufferedMiB":{:.2},"framesDecoded":{},"framesDropped":{},"bandwidthBps":{},"stalls":{},"retries":{},"cdmKeys":{},"lastSlowCueBakeMs":{:.1}}}"#,
+            r#"{{"mode":"{}","shiftMs":{:.3},"originMs":{:.3},"positionMs":{:.1},"videoRep":{},"videoW":{},"videoH":{},"videoBps":{},"abrAuto":{},"audioRep":{},"bufferVideoMs":{:.0},"bufferAudioMs":{:.0},"bufferedMiB":{:.2},"framesDecoded":{},"framesDropped":{},"bandwidthBps":{},"stalls":{},"retries":{},"cdmKeys":{},"lastSlowCueBakeMs":{:.1},"elementTime":{:.3},"readyState":{},"videoBuffered":"{}","audioBuffered":"{}"}}"#,
             if i.opts.borrow().decrypt_in_engine { "engine-decrypt" } else { "eme-clearkey" },
             i.shift.get() * 1000.0,
             i.origin_secs.get() * 1000.0,
@@ -2183,7 +2266,11 @@ impl MsePlayer {
             c.stall_events,
             c.pipeline_retries,
             i.eme_kids.borrow().len(),
-            bake
+            bake,
+            i.video.current_time(),
+            i.video.ready_state(),
+            vb,
+            ab
         )
     }
 
@@ -2204,8 +2291,9 @@ impl MsePlayer {
             }
         };
         let c = i.counters.borrow();
+        let (vb, ab) = self.buffered_text();
         format!(
-            "MSE{}  pos {:.1}s  video {}\nbuffer v {:.1}s a {:.1}s  {:.1} MiB\nframes {} dropped {}  bw {} kbps  stalls {}  keys {}",
+            "MSE{}  pos {:.1}s  video {}\nbuffer v {:.1}s a {:.1}s  {:.1} MiB\nframes {} dropped {}  bw {} kbps  stalls {}  keys {}\nel {:.2}s rs{}  vbuf [{}]  abuf [{}]",
             if i.opts.borrow().decrypt_in_engine { " (engine decrypt)" } else { " (EME ClearKey)" },
             self.media_time(),
             rep,
@@ -2216,7 +2304,11 @@ impl MsePlayer {
             drop,
             c.last_bandwidth / 1000,
             c.stall_events,
-            i.eme_kids.borrow().len()
+            i.eme_kids.borrow().len(),
+            i.video.current_time(),
+            i.video.ready_state(),
+            vb,
+            ab
         )
     }
 }

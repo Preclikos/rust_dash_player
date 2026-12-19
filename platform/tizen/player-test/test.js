@@ -479,6 +479,19 @@
       ctx.check(await waitAdvance(player.positionMs(), 8000) !== null, 'not playing after 15 s');
       ctx.check(first && /AAC/.test(first.label) && audio.length === 1, 'expected the AAC track throughout, got ' + JSON.stringify(audio));
     } },
+    { id: 'start_gap', name: 'Start gap: audio starting 1 s late still plays (gap jump)', run: async function (ctx) {
+      if (!audioAsset) { return ctx.skip('no audio-asset/ served'); }
+      var t0 = now();
+      startPlayer({ id: 'late', name: 'late audio', url: new URL(BASE + 'audio-asset/manifest-late.mpd', location.href).href, opts: {} });
+      var playing = await waitFor(isType('playing'), 20000);
+      var adv = playing ? await waitAdvance(player.positionMs(), 10000) : null;
+      var d = dbg();
+      ctx.metric('ttffMs', playing ? now() - t0 : null);
+      ctx.metric('videoBuffered', d.videoBuffered);
+      ctx.metric('audioBuffered', d.audioBuffered);
+      ctx.metric('elementTime', d.elementTime);
+      ctx.check(adv !== null, 'stuck: element time ' + d.elementTime + ', video [' + d.videoBuffered + '] audio [' + d.audioBuffered + ']');
+    } },
     { id: 'subs_vtt', name: 'Subtitles: forced WebVTT on/off + ExoPlayer placement', run: async function (ctx) {
       startPlayer(stream('auto'), { startPositionMs: 44000 });
       await waitFor(isType('playing'), 20000);
