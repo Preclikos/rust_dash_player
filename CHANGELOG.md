@@ -3,6 +3,19 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
+## Unreleased
+
+### Tizen (MSE)
+
+- **High-bitrate CENC titles play clean on Samsung Tizen 5.0.** The TV's
+  ClearKey CDM could not keep up with ~25 Mbit/s 4K HEVC (blocking, smeared
+  motion, jumps, A/V sync loss); hosts can let the player decrypt instead
+  (`decryptInEngine: true`), which appends clear fMP4 and needs no EME.
+- **Back-buffer eviction removes whole segments only**, at a segment
+  boundary and at least 12 s behind the playhead, never mid-GOP.
+- **No early "playing" after a seek outside the buffer**: the spinner clears
+  when the picture moves at the new position.
+
 ## 0.3.19
 
 ### All platforms
