@@ -303,6 +303,22 @@ pub fn parse_response(json: &str) -> Result<WrappedLicence, String> {
 
 /// The status codes the protocol gives a meaning, made readable; anything
 /// else passes through unchanged.
+/// Length and start of a licence request body for error messages, with the
+/// proof masked (the rest — version, KIDs, ephemeral key, secret id — is
+/// not secret).
+fn request_summary(body: &str) -> String {
+    let masked = match body.find("\"proof\":\"") {
+        Some(i) => {
+            let start = i + "\"proof\":\"".len();
+            let end = body[start..].find('"').map(|n| start + n).unwrap_or(body.len());
+            format!("{}***{}", &body[..start], &body[end..])
+        }
+        None => body.to_string(),
+    };
+    let head: String = masked.chars().take(80).collect();
+    format!("{} bytes, application/json: {head}…", body.len())
+}
+
 fn explain_http_error(e: BoxError) -> BoxError {
     let msg = e.to_string();
     if msg.starts_with("http 401") {
@@ -346,11 +362,22 @@ impl WrappedLicenceResolver {
 
     async fn fetch(&self, kids: &[[u8; 16]], epk_x: &[u8], epk_y: &[u8], proof: &[u8]) -> Result<WrappedLicence, BoxError> {
         let body = request_json(kids, epk_x, epk_y, proof, self.client.secret_id());
+        let sent = request_summary(&body);
         let bytes = self
             .http
             .post(self.url.clone(), RequestKind::License, Bytes::from(body), "application/json")
             .await
-            .map_err(explain_http_error)?;
+            .map_err(|e| {
+                // A refusal says what was sent: a body lost on the way (a
+                // fetch wrapper re-wrapping the Request) reads as a 400.
+                let e = explain_http_error(e);
+                let msg = e.to_string();
+                if msg.contains("http ") {
+                    crate::net::reworded(e.as_ref(), format!("{msg} [request {sent}]"))
+                } else {
+                    e
+                }
+            })?;
         let text = std::str::from_utf8(&bytes).map_err(|e| -> BoxError { format!("licence response: {e}").into() })?;
         let lic = parse_response(text)?;
         if let Some(n) = &lic.notice {
