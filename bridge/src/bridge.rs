@@ -427,6 +427,10 @@ async fn orchestrate(
     shutdown: Arc<Notify>,
     config: StartConfig,
 ) {
+    // A host that starts paused (`startPaused`) pauses the fresh Player
+    // before this; open_url starts a new session and clears `paused`, so
+    // it is put back once the manifest is open.
+    let start_paused = player.is_paused();
     // Startup races the shutdown signal: a host that shuts the handle down
     // while the manifest or init segments are still loading must not get a
     // playback started afterwards.
@@ -441,6 +445,9 @@ async fn orchestrate(
     if let Err(e) = opened {
         host.on_event(error_json("other", &format!("open_url: {e}")));
         return;
+    }
+    if start_paused {
+        player.pause();
     }
     let prepared = tokio::select! {
         // To a String at once: Box<dyn Error> is not Send across the next await.
