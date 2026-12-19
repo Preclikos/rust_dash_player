@@ -112,8 +112,8 @@ pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
   random, the one with fewer calls in flight wins) and a machine that stops
   answering is left out for 30 s, doubling up to 5 min; a TCP check and one
   trial call bring it back. A failed connect moves on at once, and a GET
-  also moves on after a 502/504/503 or a broken body. The rules are the BlackZone clients'
-  own (CLIENT_NETWORK_RULES.md R12), process-wide (`net_balance.rs`).
+  also moves on after a 502/504/503 or a broken body. The rules match what the
+  clients of a real deployment apply to their own calls, process-wide (`net_balance.rs`).
 - **No change for segments or one-address hosts.** Init and media segments
   never take this path, and a host with one address goes out on the shared
   client as before. The only extra work is a DNS check every 60 s per host.

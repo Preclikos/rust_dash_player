@@ -401,7 +401,7 @@ struct QuadUniform {
 /// so far, rounded up) and a cue is uploaded into its top-left corner and
 /// sampled from there. Allocating a texture + bind group per cue size
 /// (nearly every cue) put a create/destroy on the device at each subtitle
-/// change, which on a device shared with the host UI (BlackZoneDesktop)
+/// change, which on a device shared with the host UI (an in-app desktop host)
 /// coincided with the UI hitching on every new line.
 #[cfg_attr(target_os = "android", allow(dead_code))]
 struct GpuCue {

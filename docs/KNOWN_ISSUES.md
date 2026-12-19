@@ -173,14 +173,14 @@ renderer forced off, not on a Mali-450 device.
 
 ## Intel Iris Xe: light box behind transparent images (DX12)
 
-- **What:** in an in-app host on DX12 (BlackZoneDesktop, Slint/FemtoVG), a
+- **What:** in an in-app host on DX12 (Slint/FemtoVG), a
   light box sometimes shows where an image is transparent — subtitles and a
   static logo alike — mostly when system RAM is nearly full.
 - **Seen on:** one Intel Iris Xe machine. Not reproduced on Intel UHD
   (Raptor Lake, Xe-LP, driver 32.0.101.7088), even with RAM under 512 MB free.
 - **Workaround:** run the renderer on Vulkan (§3.1.1 of
-  `PLAYER_INTEGRATION.md`; BlackZoneDesktop has a Settings switch and
-  `--vulkan`).
+  `PLAYER_INTEGRATION.md`; a host can offer it as a setting or a
+  `--vulkan` switch).
 - **Next:** driver version of the affected machine, and whether Vulkan clears
   it there.
 

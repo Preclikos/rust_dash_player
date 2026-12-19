@@ -1,16 +1,16 @@
-//! Slint in-app host for the player — the composition BlackZoneDesktop ships,
+//! Slint in-app host for the player — the composition a real product host ships,
 //! reduced to what matters for reproducing and measuring it:
 //!
 //! * ONE wgpu device shared by Slint (FemtoVG on wgpu) and the player
-//!   (`Player::new_offscreen`), same backend/features as BlackZone's gpu.rs;
+//!   (`Player::new_offscreen`), same backend/features as the product host's GPU setup;
 //! * the video reaches the window as `slint::Image::try_from(texture)`, pulled
-//!   in every Slint render tick (BlackZone's pull mode) plus the frame-ready
+//!   in every Slint render tick (the product host's pull mode) plus the frame-ready
 //!   push;
-//! * BlackZone's UI-present gauge (Slint render time, present cadence, UI
+//! * the product host's UI-present gauge (Slint render time, present cadence, UI
 //!   judder) next to the player's own Stats, logged and summarised as JSON.
 //!
 //! The windowed `examples/desktop` never goes through this path, which is
-//! why subtitle/UI problems seen in BlackZone did not show up there.
+//! why subtitle/UI problems seen in the product did not show up there.
 //!
 //! ```text
 //! cargo run --release -- [--url MPD] [--key KID:KEY]... [--sub file.vtt] [--sub-offset-ms N]
@@ -41,7 +41,7 @@ slint::slint! {
         in property <string> hud;
         callback video_size_changed(float, float);
 
-        // Same structure as BlackZone's player screen: black rect, the video
+        // Same structure as the product host's player screen: black rect, the video
         // Image fitted inside, scrims + a seek bar drawn over it.
         Rectangle {
             background: #000000;
@@ -142,7 +142,7 @@ fn parse_args() -> Args {
 }
 
 // ---------------------------------------------------------------------------
-// Shared device — field-for-field BlackZoneDesktop/app/src/gpu.rs.
+// Shared device — field-for-field the product host's GPU setup.
 // ---------------------------------------------------------------------------
 
 struct SharedGpu {
@@ -156,7 +156,7 @@ struct SharedGpu {
 async fn shared_gpu(backend_choice: &str) -> SharedGpu {
     // Windows: Vulkan by default - the D3D11VA decoder's frames are imported
     // into Vulkan (VK_KHR_external_memory_win32, GPU-waited D3D11 fence);
-    // `--backend dx12` is BlackZoneDesktop's current path.
+    // `--backend dx12` is the product host's current path.
     #[cfg(target_os = "windows")]
     let backends = match backend_choice {
         "dx12" => wgpu::Backends::DX12,
@@ -210,7 +210,7 @@ async fn shared_gpu(backend_choice: &str) -> SharedGpu {
         })
         .await
         .expect("request_device failed");
-    // BlackZone logs and carries on; count them here so a run can fail on it.
+    // The product host logs and carries on; count them here so a run can fail on it.
     device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
         WGPU_ERRORS.fetch_add(1, Ordering::Relaxed);
         log::error!("wgpu error (continuing): {e}");
@@ -220,7 +220,7 @@ async fn shared_gpu(backend_choice: &str) -> SharedGpu {
 }
 
 // ---------------------------------------------------------------------------
-// UI-present gauge — the same counters BlackZone keeps (main.rs UI_PRESENT).
+// UI-present gauge — the same counters the product host keeps.
 // ---------------------------------------------------------------------------
 
 static WGPU_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -349,7 +349,7 @@ fn main() {
         });
     }
 
-    // Offscreen render target follows the on-screen video size (BlackZone's
+    // Offscreen render target follows the on-screen video size (the product host's
     // video_size_changed → player.resize).
     {
         let p = player.clone();
@@ -361,7 +361,7 @@ fn main() {
         });
     }
 
-    // Push: frame-ready → re-wrap the published texture (BlackZone does both
+    // Push: frame-ready → re-wrap the published texture (the product host does both
     // this and the pull below).
     {
         let ui_weak = ui.as_weak();
@@ -381,7 +381,7 @@ fn main() {
         });
     }
 
-    // Pull mode + UI-present gauge, as in BlackZone's rendering notifier.
+    // Pull mode + UI-present gauge, as in the product host's rendering notifier.
     {
         let ui_weak = ui.as_weak();
         let p = player.clone();
@@ -481,7 +481,7 @@ fn main() {
         });
         let tracks = player.get_tracks().expect("get_tracks");
         let va = tracks.video.first().expect("no video adaptation").clone();
-        // Start like BlackZone does: a mid rung, ABR from there.
+        // Start like the product host does: a mid rung, ABR from there.
         let mut reps = va.representations.clone();
         reps.sort_by_key(|r| r.bandwidth);
         let start = reps

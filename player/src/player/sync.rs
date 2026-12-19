@@ -250,7 +250,7 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
     // Set when the timeline was held (pause, starvation): the gauge's wall
     // side drops the held span as measured by this loop, while the audio
     // output stops and restarts at its own instants. The few tens of ms
-    // between them stayed in the gauge, one more per hold (BlackZone, -115
+    // between them stayed in the gauge, one more per hold (real use case: -115
     // to -870 ms over 15 pauses, lip-sync itself unchanged), so it starts
     // over after every hold.
     let mut drift_rebase = false;

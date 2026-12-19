@@ -129,7 +129,7 @@ let texture: wgpu::Texture = player.current_video_texture();
   should fall back to the other backend when the chosen one has no adapter.
 - **Resize** the ring with the on-screen video size in physical pixels
   (`player.resize`), not a fixed size.
-- Reference: `examples/desktop-slint` (same composition as BlackZoneDesktop,
+- Reference: `examples/desktop-slint` (the composition of a real in-app desktop host,
   with a UI-present gauge and `--backend vulkan|dx12`).
 
 ### 3.2 Android — embed model with TWO surfaces

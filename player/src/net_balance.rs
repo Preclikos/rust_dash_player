@@ -1,7 +1,7 @@
 //! Several server addresses for the small API calls (manifest, licence):
 //! spread them over every machine DNS names for the host, and step around one
 //! that stops answering without playback noticing. The same rules the
-//! BlackZone clients apply to their own calls (CLIENT_NETWORK_RULES.md R12).
+//! clients of a real deployment apply to their own calls.
 //!
 //! - One `reqwest::Client` per address, the host pinned to that IP
 //!   (`resolve`), so the URL, `Host`, SNI and the certificate check stay on

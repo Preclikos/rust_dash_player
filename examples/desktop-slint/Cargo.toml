@@ -3,7 +3,7 @@ name = "desktop-slint"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Slint in-app host mirroring BlackZoneDesktop: repro + perf regression harness for the offscreen path"
+description = "Slint in-app host mirroring a real product's composition: repro + perf regression harness for the offscreen path"
 
 # Its own workspace on purpose: Slint (and its wgpu patch) stays out of the
 # engine workspace, its lockfile and CI. Build from this directory.
@@ -11,7 +11,7 @@ description = "Slint in-app host mirroring BlackZoneDesktop: repro + perf regres
 
 [dependencies]
 player = { path = "../../player" }
-# Same versions/features as BlackZoneDesktop (app/Cargo.toml) — the point of
+# Same versions/features as the product host — the point of
 # this harness is to composite exactly the way the product does.
 slint = { version = "=1.18.1", features = ["unstable-wgpu-30", "unstable-winit-030", "backend-winit", "renderer-femtovg-wgpu"] }
 wgpu = "30"
@@ -22,7 +22,7 @@ env_logger = "0.11"
 
 # Slint depends on crates.io wgpu 30; the player on the Preclikos fork. Both
 # must be ONE crate for `slint::Image::try_from(wgpu::Texture)` to accept the
-# player's texture (BlackZoneDesktop/Cargo.toml carries the same patch).
+# player's texture (the product host carries the same patch).
 [patch.crates-io]
 wgpu = { git = "https://github.com/Preclikos/wgpu.git", tag = "v30.0.1-fork" }
 

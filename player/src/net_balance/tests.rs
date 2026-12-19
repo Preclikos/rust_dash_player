@@ -309,12 +309,18 @@ async fn dns_failure_keeps_the_last_good_list() {
     assert!(b.lease(HOST, 443, &[]).await.is_some(), "last good list still used");
 }
 
-/// Against production, by hand: `cargo test -p player -- --ignored production`.
-/// The real API machine plus a dead address (127.0.0.1:443): every call
+/// Against a real host, by hand:
+/// `RUST_PLAYER_FAILOVER_URL=https://host/path cargo test -p player -- --ignored real_host`.
+/// The host's real machines plus a dead address (127.0.0.1:443): every call
 /// succeeds and the dead one is left out.
 #[tokio::test]
 #[ignore]
-async fn production_failover_around_a_dead_address() {
+async fn real_host_failover_around_a_dead_address() {
+    let Ok(url) = std::env::var("RUST_PLAYER_FAILOVER_URL") else {
+        eprintln!("RUST_PLAYER_FAILOVER_URL not set, skipping");
+        return;
+    };
+    let host = reqwest::Url::parse(&url).unwrap().host_str().unwrap().to_string();
     let lookup: LookupFn = Arc::new(|host, port| {
         Box::pin(async move {
             let mut v: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port)).await?.collect();
@@ -329,10 +335,9 @@ async fn production_failover_around_a_dead_address() {
         lookup,
         probe,
     );
-    let url = "https://update.blackzone.site/desktop/win/releases.win.json";
     for _ in 0..4 {
-        assert_eq!(b.send_full(get(url)).await.unwrap().status, 200);
+        assert_eq!(b.send_full(get(&url)).await.unwrap().status, 200);
     }
     let dead = SocketAddr::from(([127, 0, 0, 1], 443));
-    assert_eq!(b.status_of("update.blackzone.site", 443, dead), Some("quarantined"));
+    assert_eq!(b.status_of(&host, 443, dead), Some("quarantined"));
 }
