@@ -466,6 +466,9 @@ pub(super) async fn video_decoder_task(
     // difference between the new rung's first frame landing inside OLD's frame
     // cushion and landing ~0.7 s after it ran dry.
     let mut pending_prepare: Option<PrepareHandle> = first_prepared;
+    // Why the feed loop ended and the last segment it fed (end trace).
+    let end: &str;
+    let mut last_segment: Option<usize> = None;
     loop {
         let boundary_t0 = Instant::now();
         let prepared = match pending_prepare.take() {
@@ -480,10 +483,12 @@ pub(super) async fn video_decoder_task(
             // (nothing to overlap with).
             None => {
                 let Some(segment) = receiver.recv().await else {
+                    end = "segment channel closed";
                     break;
                 };
                 if stop_flag.load(Ordering::Relaxed) {
                     log::debug!("[dec] stop signal received between segments; aborting drain");
+                    end = "stop flag between segments";
                     break;
                 }
                 prepare(segment)
@@ -494,6 +499,7 @@ pub(super) async fn video_decoder_task(
             }
         };
         if stop_flag.load(Ordering::Relaxed) {
+            end = "stop flag after prepare";
             break;
         }
         // Kick off the NEXT segment's preparation before feeding this one
@@ -532,9 +538,11 @@ pub(super) async fn video_decoder_task(
         // it still holds (all before the boundary) reach the screen.
         if prepared.id >= feed_end.load(Ordering::Relaxed) {
             log::debug!("[dec] segment {} is the next representation's; ending the feed", prepared.id);
+            end = "feed end (warm handoff)";
             break;
         }
         log::debug!("[dec] consuming video segment: {}", prepared.id);
+        last_segment = Some(prepared.id);
         stats.diag_video_seg.fetch_add(1, Ordering::Relaxed);
         stats.video_segment_id.store(prepared.id as u64, Ordering::Relaxed);
         let data_vec = prepared.data_vec;
@@ -558,6 +566,7 @@ pub(super) async fn video_decoder_task(
                     prepared.id,
                     first_pts_us / 1000
                 );
+                end = "switch cutoff (decoder handoff)";
                 break;
             }
         }
@@ -575,6 +584,7 @@ pub(super) async fn video_decoder_task(
             // keeps the swap responsive.
             if stop_flag.load(Ordering::Relaxed) {
                 log::debug!("[dec] stop signal received mid-segment; aborting drain");
+                log_decode_end(&stats, "stop flag mid-segment", last_segment);
                 return Ok(());
             }
             // Nothing was queued at the boundary (thin buffer): start the next
@@ -615,6 +625,7 @@ pub(super) async fn video_decoder_task(
             )
             .await?
             {
+                log_decode_end(&stats, "frame channel closed or stop (drain)", last_segment);
                 return Ok(());
             }
 
@@ -631,6 +642,7 @@ pub(super) async fn video_decoder_task(
         }
     }
 
+    log_decode_end(&stats, end, last_segment);
     // End of input: let the codec emit what it still holds. A callback-driven
     // decoder needs event-loop turns for that (native ones are pulled below).
     decoder.signal_end_of_stream();
@@ -682,6 +694,13 @@ pub(super) async fn video_decoder_task(
     }
 
     Ok(())
+}
+
+/// Records why the video decode task stopped feeding (see the premature-end
+/// report in av_sync).
+fn log_decode_end(stats: &StatsState, reason: &str, last_segment: Option<usize>) {
+    let seg = last_segment.map(|s| s.to_string()).unwrap_or_else(|| "none".into());
+    stats.debug.log("end", format!("video decode ended: {reason} (last seg {seg})"));
 }
 
 /// Pull every frame the video decoder currently has ready into the reorder

@@ -442,8 +442,11 @@ async fn orchestrate(
             return;
         }
     };
+    // The player has already reported this failure as an `Error` event (with
+    // its real kind, e.g. manifest_parse / network / http_401); reporting it
+    // here as well gave the host every failed start twice.
     if let Err(e) = opened {
-        host.on_event(error_json("other", &format!("open_url: {e}")));
+        log::warn!("[bridge] open_url failed (reported by the player): {e}");
         return;
     }
     if start_paused {
@@ -457,8 +460,9 @@ async fn orchestrate(
             return;
         }
     };
+    // Reported by the player, as for open_url above.
     if let Err(e) = prepared {
-        host.on_event(error_json("other", &format!("prepare: {e}")));
+        log::warn!("[bridge] prepare failed (reported by the player): {e}");
         return;
     }
     let tracks = match player.get_tracks() {

@@ -1185,7 +1185,13 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         // carrying them over would show cues timed against other media.
         self.clear_external_subtitle_tracks();
         self.reset_session().await;
-        let base_url = Self::parse_base_url(url)?;
+        let base_url = match Self::parse_base_url(url) {
+            Ok(u) => u,
+            Err(e) => {
+                self.emit_error(PlayerErrorKind::Other, format!("manifest url: {}", e));
+                return Err(e);
+            }
+        };
         self.base_url = Some(base_url);
         let url = url.to_string();
         let prefetched = self.manifest_prefetch.lock().unwrap().take();
@@ -1265,7 +1271,10 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
 
     pub async fn prepare(&mut self) -> Result<(), Box<dyn Error>> {
         #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        ffmpeg_next::init()?;
+        if let Err(e) = ffmpeg_next::init() {
+            self.emit_error(PlayerErrorKind::Other, format!("ffmpeg init: {}", e));
+            return Err(e.into());
+        }
         // A new stream: whatever rung overloaded the decoder in the last one
         // says nothing about this ladder.
         self.abr_pixel_cap.store(u64::MAX, Ordering::Relaxed);
@@ -1274,11 +1283,17 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
 
         let manifest = match &self.manifest {
             Some(m) => m,
-            None => return Err("Manifest not loaded!".into()),
+            None => {
+                self.emit_error(PlayerErrorKind::Other, "prepare: manifest not loaded");
+                return Err("Manifest not loaded!".into());
+            }
         };
         let base_url = match &self.base_url {
             Some(u) => u.to_string(),
-            None => return Err("BaseUrl not loaded!".into()),
+            None => {
+                self.emit_error(PlayerErrorKind::Other, "prepare: base url not loaded");
+                return Err("BaseUrl not loaded!".into());
+            }
         };
         let mut tracks = match Tracks::new(base_url, &manifest.mpd, &manifest.content, &self.http).await {
             Ok(t) => t,

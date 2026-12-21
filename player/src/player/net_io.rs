@@ -79,13 +79,18 @@ pub(super) async fn download_task(
     // into this task's Err below (natural completion / stop / soft-end /
     // receiver-drop all stay Ok).
     let mut gave_up: Option<Box<dyn Error + Send + Sync>> = None;
+    // Why this task ended, for the end trace a premature end reports.
+    let mut end_reason = "all segments downloaded";
+    let mut end_index = segment_slice.len();
     for i in start_index..segment_slice.len() {
+        end_index = i;
         // A dropped receiver means the consumer (this pipeline's decode side) is
         // gone — a rebuild/ABR swap tore it down. Stop immediately; this is not
         // a network failure and must NOT hit the retry path, or an orphaned
         // downloader spams "downstream receiver dropped" for 30 s and wedges the
         // rebuild (see ABR_REBUILD_ORPHANED_DOWNLOADER handoff).
         if stop_flag.load(Ordering::Relaxed) || segment_sender.is_closed() {
+            end_reason = if segment_sender.is_closed() { "receiver closed" } else { "stop flag" };
             break;
         }
         // Soft end: supervisor sets this to the NEW pipeline's start
@@ -94,6 +99,7 @@ pub(super) async fn download_task(
         // Re-read every iteration so an in-flight swap takes effect
         // promptly.
         if i >= soft_end_exclusive.load(Ordering::Relaxed) {
+            end_reason = "soft end";
             log::debug!(
                 "[dl] soft end at segment {} reached (limit={}); pipeline draining for swap",
                 i,
@@ -262,8 +268,29 @@ pub(super) async fn download_task(
         // the buffer is HEALTHY/full (backpressure), which flashed the host's
         // loading spinner periodically during otherwise-fine playback.
         if should_break {
+            end_reason = if gave_up.is_some() {
+                "gave up"
+            } else if segment_sender.is_closed() {
+                "receiver closed"
+            } else if stop_flag.load(Ordering::Relaxed) {
+                "stop flag"
+            } else {
+                "stop notified or switch took over"
+            };
             break;
         }
+    }
+    if end_reason == "all segments downloaded" {
+        end_index = segment_slice.len();
+    }
+    if let Some(s) = &stats {
+        s.debug.log(
+            "end",
+            format!(
+                "{track:?} download ended: {end_reason} at seg {end_index}/{} (from {start_index})",
+                segment_slice.len()
+            ),
+        );
     }
     if let Some(e) = gave_up {
         return Err(crate::net::with_context(

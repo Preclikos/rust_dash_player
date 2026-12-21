@@ -3,7 +3,20 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
-## Unreleased
+## 0.3.20
+
+### All platforms
+
+- **Each failed start is reported once.** A manifest or index download that
+  fails at start reached the host twice: as the player's `Error` event with
+  its real kind (`manifest_parse`, `network`, `http_401`, …) and again from
+  the bridge as `other` (`open_url: …` / `prepare: …`). The bridge no longer
+  repeats it, and every `open_url` / `prepare` failure now raises the
+  player's `Error` event.
+- **"Stream ended prematurely" errors say why.** The error detail now ends
+  with a short trace of how the pipeline stopped: which of download, decode,
+  video supervisor or sync loop ended first, its reason and the segment it
+  had reached, plus the switches and events just before.
 
 ### Tizen (MSE)
 

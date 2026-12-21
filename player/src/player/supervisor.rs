@@ -408,6 +408,7 @@ pub(super) async fn video_supervisor(
         let SoftSwitch { repr: new_repr, at_buffer_end, keep_ahead_ms } = loop {
             tokio::select! {
                 _ = stop.notified() => {
+                    stats.debug.log("end", format!("video supervisor: stop notified (flag {})", stop_flag.load(Ordering::Relaxed)));
                     signal_stop(&cur_flag, &cur_stop);
                     let _ = cur_handle.await;
                     return Ok(());
@@ -419,6 +420,7 @@ pub(super) async fn video_supervisor(
                             // frame_sender drops, the channel closes, and
                             // av_sync fires EndOfStream.
                             log::info!("[video] supervisor: pipeline exited naturally; closing");
+                            stats.debug.log("end", format!("video supervisor: pipeline {} exited naturally", current_repr.id));
                             return Ok(());
                         }
                         Ok(Err(e)) => (e.to_string(), crate::net::request_error_kind(e.as_ref())),
@@ -574,6 +576,7 @@ pub(super) async fn video_supervisor(
                     let _ = switch_rx.changed().await;
                 } => {
                     if stop_flag.load(Ordering::Relaxed) {
+                        stats.debug.log("end", "video supervisor: stop flag on a switch request");
                         signal_stop(&cur_flag, &cur_stop);
                         let _ = cur_handle.await;
                         return Ok(());
@@ -701,6 +704,7 @@ pub(super) async fn video_supervisor(
                 }
             },
             _ = stop.notified() => {
+                stats.debug.log("end", format!("video supervisor: stop notified during an ABR switch (flag {})", stop_flag.load(Ordering::Relaxed)));
                 signal_stop(&cur_flag, &cur_stop);
                 let _ = cur_handle.await;
                 return Ok(());
@@ -709,7 +713,13 @@ pub(super) async fn video_supervisor(
                 // OLD ended before NEW even started; nothing to swap into.
                 let (detail, request_kind) = match res {
                     // Natural EOF during the prefetch: close as usual.
-                    Ok(Ok(())) => return Ok(()),
+                    Ok(Ok(())) => {
+                        stats.debug.log(
+                            "end",
+                            format!("video supervisor: pipeline {} exited during the ABR prefetch", current_repr.id),
+                        );
+                        return Ok(());
+                    }
                     Ok(Err(e)) => (e.to_string(), crate::net::request_error_kind(e.as_ref())),
                     Err(e) => (format!("pipeline task panicked: {}", e), None),
                 };
@@ -769,6 +779,7 @@ pub(super) async fn video_supervisor(
                 );
             }
             _ = stop.notified() => {
+                stats.debug.log("end", format!("video supervisor: stop notified during an ABR switch (flag {})", stop_flag.load(Ordering::Relaxed)));
                 // Tear NEW's prefetch down (the flag makes download_task exit;
                 // dropping new_pf closes its channel too) and OLD, then exit.
                 signal_stop(&new_flag, &new_stop);
@@ -820,6 +831,7 @@ pub(super) async fn video_supervisor(
                 tokio::select! {
                     _ = crate::rt::sleep(Duration::from_millis(remaining.min(250))) => {}
                     _ = stop.notified() => {
+                        stats.debug.log("end", format!("video supervisor: stop notified during an ABR switch (flag {})", stop_flag.load(Ordering::Relaxed)));
                         signal_stop(&new_flag, &new_stop);
                         signal_stop(&cur_flag, &cur_stop);
                         let _ = cur_handle.await;
@@ -984,6 +996,7 @@ pub(super) async fn video_supervisor(
             tokio::select! {
                 _ = crate::rt::sleep(if old_done { TAIL_POLL } else { Duration::from_millis(remaining.min(120)) }) => {}
                 _ = stop.notified() => {
+                    stats.debug.log("end", format!("video supervisor: stop notified during an ABR switch (flag {})", stop_flag.load(Ordering::Relaxed)));
                     signal_stop(&new_flag, &new_stop);
                     // Unblock a warm NEW decode parked on its full gate so it
                     // can observe the flag and drop the HW decoder — otherwise
@@ -1166,6 +1179,7 @@ pub(super) async fn video_supervisor(
             // splices there cleanly.
             None => {
                 if !wait_for_video_window(&video_window, direct, &stop_flag).await {
+                    stats.debug.log("end", "video supervisor: stopped while waiting for the surface (switch)");
                     signal_stop(&new_flag, &new_stop);
                     return Ok(());
                 }

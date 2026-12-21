@@ -62,6 +62,35 @@ impl VideoAtTarget {
     }
 }
 
+/// Records why a sync loop returned (see [`end_trace`]).
+fn log_sync_end(stats: &StatsState, what: &str, stop_flag: &AtomicBool) {
+    stats.debug.log("end", format!("{what} (stop flag {})", stop_flag.load(Ordering::Relaxed)));
+}
+
+/// The newest debug-log entries, compact, for a premature-end report: which
+/// of download / decode / supervisor / sync loop ended first and why, plus
+/// the switches and surface events right before. Kept under `max_chars`
+/// (host crash reporters cap a custom key at ~1 KiB) by dropping the oldest.
+fn end_trace(stats: &StatsState, max_chars: usize) -> String {
+    const ENTRY_MAX_CHARS: usize = 110;
+    let mut parts: Vec<String> = stats
+        .debug
+        .recent(14)
+        .into_iter()
+        .map(|e| {
+            let mut s = format!("{:.1}s@{}s {}: {}", e.t_s, e.position_ms / 1000, e.kind, e.text);
+            if s.chars().count() > ENTRY_MAX_CHARS {
+                s = s.chars().take(ENTRY_MAX_CHARS).collect();
+            }
+            s
+        })
+        .collect();
+    while parts.len() > 1 && parts.iter().map(|p| p.len() + 3).sum::<usize>() > max_chars {
+        parts.remove(0);
+    }
+    parts.join(" | ")
+}
+
 /// A media-time span as the real time it takes at `rate`. Exactly the input
 /// at 1.0, so the pacing arithmetic is unchanged unless a rate is in force.
 #[inline]
@@ -371,7 +400,10 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
                 let park_started = Instant::now();
                 tokio::select! {
                     _ = crate::rt::sleep(Duration::from_millis(100)) => {}
-                    _ = stop.notified() => return,
+                    _ = stop.notified() => {
+                        log_sync_end(&stats, "video sync loop: stop notified (audio park)", &stop_flag);
+                        return;
+                    }
                 }
                 // While VIDEO is starving too, `starvation_started` already
                 // spans this park and is added in full on recovery; adding
@@ -389,7 +421,10 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
                 maybe = input_rx.recv() => {
                     let f = match maybe {
                         Some(f) => f,
-                        None => return,
+                        None => {
+                            log_sync_end(&stats, "video sync loop: frame channel closed", &stop_flag);
+                            return;
+                        }
                     };
                     if starving {
                         let waited = starvation_started
@@ -450,7 +485,10 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
                     }
                     continue;
                 }
-                _ = stop.notified() => return,
+                _ = stop.notified() => {
+                    log_sync_end(&stats, "video sync loop: stop notified", &stop_flag);
+                    return;
+                }
             }
         };
         // Frame-accurate seek: drop frames decoded from the segment-start
@@ -1217,7 +1255,10 @@ pub(super) async fn audio_sync_loop<A: AudioSink>(
                 maybe = input_rx.recv() => {
                     let f = match maybe {
                         Some(f) => f,
-                        None => return,
+                        None => {
+                            log_sync_end(&stats, "audio sync loop: sample channel closed", &stop_flag);
+                            return;
+                        }
                     };
                     stats.diag_audio_sync.fetch_add(1, Ordering::Relaxed);
                     if starving {
@@ -1256,7 +1297,10 @@ pub(super) async fn audio_sync_loop<A: AudioSink>(
                     }
                     continue;
                 }
-                _ = stop.notified() => return,
+                _ = stop.notified() => {
+                    log_sync_end(&stats, "audio sync loop: stop notified", &stop_flag);
+                    return;
+                }
             }
         };
         if frame.samples.is_empty() {
@@ -1331,7 +1375,10 @@ pub(super) async fn audio_sync_loop<A: AudioSink>(
             _ = sink.put_samples(pcm) => {
                 stats.diag_audio_sunk.fetch_add(1, Ordering::Relaxed);
             }
-            _ = stop.notified() => return,
+            _ = stop.notified() => {
+                log_sync_end(&stats, "audio sync loop: stop notified", &stop_flag);
+                return;
+            }
         }
         if preroll.queued(pcm.len() / channels) {
             log::debug!(
@@ -1551,6 +1598,7 @@ pub(super) async fn av_sync_handler<V: VideoSink, A: AudioSink>(
         gate.elapsed().as_millis()
     );
     let stats_audio = Arc::clone(&stats);
+    let stats_end = Arc::clone(&stats);
     let events_audio = Arc::clone(&events);
     let at_target = Arc::new(VideoAtTarget::new());
     let paused_audio = Arc::clone(&paused);
@@ -1609,16 +1657,18 @@ pub(super) async fn av_sync_handler<V: VideoSink, A: AudioSink>(
         if dur == 0 || pos + PREMATURE_END_GUARD_MS >= dur {
             let _ = events.send(PlayerEvent::EndOfStream);
         } else {
+            let trace = end_trace(&stats_end, 800);
             log::error!(
-                "[av_sync] stream ended prematurely at {}ms of {}ms — reporting as network error",
-                pos, dur
+                "[av_sync] stream ended prematurely at {}ms of {}ms — reporting as network error; trace: {}",
+                pos, dur, trace
             );
             let _ = events.send(PlayerEvent::Error {
                 kind: PlayerErrorKind::Network,
                 detail: format!(
-                    "stream ended prematurely at {}s of {}s (network outage?)",
+                    "stream ended prematurely at {}s of {}s (network outage?) | {}",
                     pos / 1000,
-                    dur / 1000
+                    dur / 1000,
+                    trace
                 ),
             });
         }
