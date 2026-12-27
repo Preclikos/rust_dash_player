@@ -3,6 +3,25 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
+## 0.3.21
+
+### All platforms
+
+- **A stream that ends in the middle of the title resumes by itself.** When
+  the pipeline ran out well before the end without any error, playback stopped
+  with a `network` error although the buffer was full. The player now rebuilds
+  the pipeline at the same position and raises `GlitchRecovered` with the
+  reason (Android: `onGlitchRecovered`). Only a stream that ends at the same
+  place a fourth time is reported as an error.
+
+### Android
+
+- **A full 4K decoder no longer locks itself up.** While the codec refused
+  input, the frames it had finished were not collected, so a small output pool
+  could fill up for good (`input-buffer stall 3000ms`). They are now collected
+  while waiting. The error is raised only when the codec gives no output
+  either, and says how many output buffers were out.
+
 ## 0.3.20
 
 ### All platforms

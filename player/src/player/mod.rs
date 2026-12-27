@@ -2792,6 +2792,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         #[cfg(target_os = "android")]
         crate::decoders::mediacodec::set_content_fps(video_fps.map(|f| f.as_f32()));
         let pending_resume = Arc::clone(&self.pending_resume);
+        let stop_epoch = Arc::clone(&self.stop_epoch);
         let pipeline_live = Arc::clone(&self.pipeline_live);
         let abr_switch_at = Arc::clone(&self.abr_switch_at);
         let audio_passthrough = Arc::clone(&self.audio_passthrough);
@@ -2822,9 +2823,11 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             // seek_target) or a natural EndOfStream (stop_flag stays false)
             // leaves seek_target None after the pipeline ends → we exit.
             let mut first_generation = true;
+            let mut resume_budget = ResumeBudget::new();
             loop {
-                let seek_offset = {
+                let (seek_offset, epoch) = {
                     let mut target = seek_target.write().await;
+                    let epoch = stop_epoch.load(Ordering::SeqCst);
                     let requested = target.take();
                     // A restart comes here only because the tail saw a seek
                     // target. If it is gone now, stop() cleared it in between:
@@ -2839,9 +2842,10 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                     // Priority: explicit seek > resume position parked by an
                     // exhausted-retries stop ("continue where we stopped" on
                     // the consumer's next play()) > start of content.
-                    requested
+                    let offset = requested
                         .or_else(|| pending_resume.lock().unwrap().take())
-                        .unwrap_or(Duration::ZERO)
+                        .unwrap_or(Duration::ZERO);
+                    (offset, epoch)
                 };
 
                 // Release any passthrough sink from the previous pipeline
@@ -3149,7 +3153,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                     position_ms.clone(),
                     seek_target.clone(),
                 ));
-                av_sync_handler(
+                let premature = av_sync_handler(
                     gen,
                     seek_offset,
                     origin,
@@ -3173,6 +3177,34 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                 )
                 .await;
                 audio_watchdog.abort();
+
+                // The picture ran out in the middle of the title: carry on from
+                // there, and let the host know why it happened. Only a stream
+                // that keeps doing it at one place is an error.
+                if let Some(end) = premature {
+                    match resume_budget.take(end.position_ms) {
+                        Some(attempt) => {
+                            let target = Duration::from_millis(end.position_ms);
+                            if request_resume(target, epoch, &stop_epoch, &seek_target, &stop_flag).await {
+                                stats.pipeline_retries.fetch_add(1, Ordering::Relaxed);
+                                *stats.clock_sample.lock().unwrap() = None;
+                                *rebuild_reason.lock().unwrap() = BufferingReason::Stall;
+                                let _ = events.send(PlayerEvent::GlitchRecovered {
+                                    detail: end.detail(&format!("resuming, {attempt}/{}", ResumeBudget::MAX)),
+                                });
+                                audio_sink.flush();
+                                audio_sink.set_paused(true);
+                                stop.notify_waiters();
+                            }
+                        }
+                        None => {
+                            let _ = events.send(PlayerEvent::Error {
+                                kind: PlayerErrorKind::Network,
+                                detail: end.detail(&format!("gave up after {} resumes", ResumeBudget::MAX)),
+                            });
+                        }
+                    }
+                }
 
                 let (play_res, audio_res) = join!(video, audio);
                 log_task_result("video_supervisor", play_res);

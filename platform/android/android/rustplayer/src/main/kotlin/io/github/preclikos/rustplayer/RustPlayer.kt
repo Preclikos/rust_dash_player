@@ -80,6 +80,14 @@ class RustPlayer(private val context: Context) {
         fun onSubtitleTrackFailed(representationId: Int, kind: String, detail: String) {}
 
         /**
+         * Something went wrong and the player is carrying on by itself, e.g.
+         * the picture ended in the middle of the title and playback resumes
+         * there. Nothing to show the viewer; [detail] says why it happened and
+         * belongs in the host's error reporting, or nobody learns about it.
+         */
+        fun onGlitchRecovered(detail: String) {}
+
+        /**
          * Raw 1 Hz stats JSON (debug-HUD food): decoder, frames
          * decoded/dropped, av_drift_ms, video/audio_buffer_ahead_ms,
          * video_segment, stall_events, pipeline_retries, render_gap_max_ms,
@@ -547,6 +555,7 @@ class RustPlayer(private val context: Context) {
             }
             "end_of_stream" -> l.onEnded()
             "error" -> l.onError(o.optString("kind"), o.optString("detail"))
+            "glitch_recovered" -> l.onGlitchRecovered(o.optString("detail"))
             "subtitle_track_failed" -> l.onSubtitleTrackFailed(
                 o.optInt("representation_id"), o.optString("kind"), o.optString("detail")
             )

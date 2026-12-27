@@ -52,7 +52,9 @@ pub enum PlayerEvent {
     },
     /// Track selection changed (initial, user switch, or future ABR).
     TrackChanged { kind: TrackKind, info: TrackInfo },
-    /// Decoder hiccup the player recovered from. UI hint, not fatal.
+    /// The player carries on by itself after something that would have ended
+    /// playback: the pipeline ran out in the middle of the title and is being
+    /// rebuilt there. Not fatal; `detail` says why, for the host's reports.
     GlitchRecovered { detail: String },
     /// The selected subtitle track could not be loaded: its file did not
     /// download or parse, or a font the manifest marks essential did not

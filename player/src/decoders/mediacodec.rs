@@ -115,6 +115,11 @@ pub struct MediaCodecDecoder {
     /// and how long configure held off for a slow release.
     created_ms: u64,
     slow_release_wait_ms: u32,
+    /// Direct mode: a free input buffer taken by `try_submit` for the sample
+    /// that `submit` queues next.
+    input_slot: Option<usize>,
+    /// Direct mode: how long the codec has refused input without giving output.
+    input_wait: Option<super::input_wait::InputWait>,
 }
 
 /// Learned in this process: a decoder refused to start while a previous
@@ -229,6 +234,8 @@ pub struct SharedDirectCodec {
     /// output buffer is out (queued in SurfaceFlinger or held by us): the
     /// release lead is starving the decoder (see `crate::present_lead`).
     input_blocked_since_ms: std::sync::atomic::AtomicU64,
+    /// Output buffers dequeued and not released yet (channel, renderer).
+    output_held: std::sync::atomic::AtomicU32,
     /// Set by [`stop`](Self::stop), reported when the codec is deleted.
     teardown: std::sync::Mutex<Option<Teardown>>,
 }
@@ -844,6 +851,7 @@ impl DirectVideoFrame {
     /// values in the past display at the next vsync).
     pub fn render_at(&self, present_ns: i64) {
         if !self.released.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.codec.output_held.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             self.codec.release_at(self.index, present_ns);
         }
     }
@@ -860,6 +868,7 @@ impl DirectVideoFrame {
 impl Drop for DirectVideoFrame {
     fn drop(&mut self) {
         if !self.released.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.codec.output_held.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             self.codec.release_drop(self.index);
         }
     }
@@ -917,6 +926,8 @@ impl MediaCodecDecoder {
             decoder_hint: String::new(),
             created_ms: 0,
             slow_release_wait_ms: 0,
+            input_slot: None,
+            input_wait: None,
         }
     }
 
@@ -1553,6 +1564,7 @@ impl MediaCodecDecoder {
                 placeholder: std::sync::Mutex::new(None),
                 deferred: std::sync::Mutex::new((false, Vec::new())),
                 input_blocked_since_ms: std::sync::atomic::AtomicU64::new(0),
+                output_held: std::sync::atomic::AtomicU32::new(0),
                 teardown: std::sync::Mutex::new(None),
             }));
             register_rendered_callback(codec);
@@ -1574,6 +1586,74 @@ impl MediaCodecDecoder {
         Ok(())
     }
 
+    /// Take a free input buffer from the direct codec into `input_slot`, without
+    /// waiting. `Ok(false)` = none free. An error once the codec has refused
+    /// input for too long with nothing coming out of it either, so the
+    /// supervisor rebuilds it instead of the picture standing still forever.
+    fn poll_input_slot(&mut self) -> Result<bool, DecoderError> {
+        use std::sync::atomic::Ordering;
+        if self.input_slot.is_some() {
+            return Ok(true);
+        }
+        let direct = Arc::clone(self.direct.as_ref().unwrap());
+        // Poll with no timeout: a blocking dequeue would hold `call_lock`, and
+        // the render thread's releaseOutputBufferAtTime needs the same lock
+        // (presenting a frame waited up to 28 ms on the Streamer).
+        let idx = {
+            let _l = direct.call_lock.lock().unwrap();
+            unsafe { ndk_sys::AMediaCodec_dequeueInputBuffer(direct.raw, 0) }
+        };
+        if idx >= 0 {
+            direct.input_blocked_since_ms.store(0, Ordering::Relaxed);
+            self.input_wait = None;
+            self.input_slot = Some(idx as usize);
+            return Ok(true);
+        }
+        if idx != -1 {
+            // Anything but AMEDIACODEC_INFO_TRY_AGAIN_LATER (-1).
+            return Err(self.direct_failure(format!("dequeueInputBuffer(direct): {}", idx)));
+        }
+        let _ = direct.input_blocked_since_ms.compare_exchange(
+            0,
+            uptime_ms(),
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        let now = std::time::Instant::now();
+        let wait = self.input_wait.get_or_insert_with(|| super::input_wait::InputWait::new(now));
+        let waited_ms = wait.poll(now);
+        let produced = self.decoded_frame_idx;
+        // Which side is stuck: buffers held by the app (queued or waiting to
+        // be shown) versus a codec that has them all and does nothing.
+        let held = direct.output_held.load(Ordering::Relaxed);
+        // Never any output since configure: a codec that lost the race for the
+        // Surface. Shorter, nothing was on screen yet.
+        if produced == 0 && waited_ms >= 2_000 {
+            return Err(format!(
+                "submit_direct: codec produced no output {}ms after configure (wedged Surface)",
+                waited_ms
+            )
+            .into());
+        }
+        // It worked and then stopped (before the 5 s input ANR).
+        if waited_ms >= 3_000 {
+            return Err(format!(
+                "submit_direct: input-buffer stall {}ms (no output either, produced={}, output buffers held={})",
+                waited_ms, produced, held
+            )
+            .into());
+        }
+        if wait.warn_due(waited_ms) {
+            log::warn!(
+                "[mc-direct] dequeue_input stall {}ms produced={} held={} (produced=0 => codec emits no output after this seek/start)",
+                waited_ms,
+                produced,
+                held
+            );
+        }
+        Ok(false)
+    }
+
     /// Direct-mode submit: same Annex-B conversion, raw FFI input queue.
     fn submit_direct(&mut self, annex_b: &[u8], pts_us: i64) -> Result<(), DecoderError> {
         // After an in-place switch the new representation's parameter sets go
@@ -1587,94 +1667,23 @@ impl MediaCodecDecoder {
             }
             None => annex_b,
         };
-        // Frames the codec has emitted so far this session. Frozen during the
-        // dequeue_input spin (try_recv runs on the same task), so logging it at
-        // a stall tells us whether the codec ever produced output: 0 after a
-        // seek/start-at-offset == the codec accepts input but emits nothing
-        // (lifecycle/Surface issue), vs >0 == it flowed then backed up.
-        let produced = self.decoded_frame_idx;
+        // `try_submit` has the buffer already; a plain `submit` waits for one.
+        let idx = loop {
+            if let Some(idx) = self.input_slot.take() {
+                break idx;
+            }
+            if self.poll_input_slot()? {
+                continue;
+            }
+            // Bail promptly on teardown (seek/track-switch): the supervisor
+            // treats an error while stop_flag is set as a clean teardown.
+            if self.stop_requested() {
+                return Err("submit_direct: stop signalled".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        };
         let direct = self.direct.as_ref().unwrap();
         unsafe {
-            let idx = {
-                let mut retries = 0u32;
-                let waiting_since = std::time::Instant::now();
-                loop {
-                    // [B] Bail promptly on teardown (seek/track-switch) instead
-                    // of spinning a codec that's being torn down — otherwise
-                    // this blocking spin strands the decode task and the
-                    // pipeline rebuild can't join it. The supervisor treats an
-                    // error while stop_flag is set as a clean teardown.
-                    if let Some(stop) = &self.stop_signal {
-                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                            return Err("submit_direct: stop signalled".into());
-                        }
-                    }
-                    // Poll without waiting and sleep OUTSIDE the lock. A 5 ms
-                    // blocking dequeue held `call_lock` the whole time, and the
-                    // render thread's releaseOutputBufferAtTime needs the same
-                    // lock: while the input was full (start, seek, buffer fill)
-                    // presenting a frame waited up to 28 ms on the Streamer.
-                    let idx = {
-                        let _l = direct.call_lock.lock().unwrap();
-                        ndk_sys::AMediaCodec_dequeueInputBuffer(direct.raw, 0)
-                    };
-                    if idx >= 0 {
-                        direct.input_blocked_since_ms.store(0, std::sync::atomic::Ordering::Relaxed);
-                        break idx as usize;
-                    }
-                    if idx != -1 {
-                        // Anything but AMEDIACODEC_INFO_TRY_AGAIN_LATER (-1).
-                        return Err(self.direct_failure(format!("dequeueInputBuffer(direct): {}", idx)));
-                    }
-                    if retries == 0 {
-                        let _ = direct.input_blocked_since_ms.compare_exchange(
-                            0,
-                            uptime_ms(),
-                            std::sync::atomic::Ordering::Relaxed,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                    }
-                    retries += 1;
-                    let waited_ms = waiting_since.elapsed().as_millis() as u64;
-                    // [A] produced==0 watchdog: a freshly (re)configured codec
-                    // that accepts no more input AND has never emitted output is
-                    // wedged (the lifecycle/Surface race — produced=0). Bail
-                    // (~2s) so the supervisor rebuilds the pipeline rather than
-                    // spinning forever. produced>0 is ordinary backpressure (it
-                    // recovers once the renderer drains output buffers) → keep
-                    // waiting; don't false-trip on it.
-                    if produced == 0 && waited_ms >= 2_000 {
-                        return Err(format!(
-                            "submit_direct: codec produced no output {}ms after configure (wedged Surface)",
-                            waited_ms
-                        )
-                        .into());
-                    }
-                    // [Fix2] Catch-all: an input-buffer stall this long with
-                    // output already flowing (produced>0) is a backpressure
-                    // deadlock the renderer isn't clearing (codec output pool
-                    // exhausted, e.g. buffers stuck awaiting present). Bail (~3s,
-                    // before the 5s input-ANR) so the supervisor rebuilds onto a
-                    // fresh codec + pool instead of spinning forever.
-                    if waited_ms >= 3_000 {
-                        return Err(format!(
-                            "submit_direct: input-buffer stall {}ms (backpressure deadlock, produced={})",
-                            waited_ms,
-                            produced
-                        )
-                        .into());
-                    }
-                    if retries % 500 == 0 {
-                        log::warn!(
-                            "[mc-direct] dequeue_input stall {}ms pts={} produced={} (produced=0 => codec emits no output after this seek/start)",
-                            waited_ms,
-                            pts_us / 1000,
-                            produced
-                        );
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            };
             let mut cap: usize = 0;
             let buf = {
                 let _l = direct.call_lock.lock().unwrap();
@@ -1710,6 +1719,9 @@ impl MediaCodecDecoder {
                 ndk_sys::AMediaCodec_dequeueOutputBuffer(direct.raw, &mut info, 0)
             };
             if idx >= 0 {
+                direct.output_held.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // Output moves, so a refused input is ordinary backpressure.
+                self.input_wait = None;
                 let pts_us = info.presentationTimeUs;
                 let frame_idx = self.decoded_frame_idx;
                 if self.last_decoded_pts_us >= 0 && pts_us < self.last_decoded_pts_us {
@@ -1923,6 +1935,8 @@ impl HwVideoDecoder for MediaCodecDecoder {
         // Surface (HW plane carries HDR/HDR10+/DV to the display) — no
         // ImageReader, no GL involvement for video pixels.
         self.direct_window = params.direct_window;
+        self.input_slot = None;
+        self.input_wait = None;
         self.codec_label = mime.to_string();
         self.configured_size = (params.width, params.height);
         self.surface_wait_ms = 0;
@@ -2080,6 +2094,15 @@ impl HwVideoDecoder for MediaCodecDecoder {
             params.height
         );
         Ok(())
+    }
+
+    fn try_submit(&mut self, sample: &[u8], pts_us: i64) -> Result<bool, DecoderError> {
+        // Ask for the buffer first: converting the sample is not free, and it
+        // may be offered many times before the codec takes it.
+        if self.direct.is_some() && !self.poll_input_slot()? {
+            return Ok(false);
+        }
+        self.submit(sample, pts_us).map(|()| true)
     }
 
     fn submit(&mut self, sample: &[u8], pts_us: i64) -> Result<(), DecoderError> {
@@ -2370,6 +2393,9 @@ impl HwVideoDecoder for MediaCodecDecoder {
                 ndk_sys::AMediaCodec_flush(direct.raw);
             }
         }
+        // A flush takes every input buffer back.
+        self.input_slot = None;
+        self.input_wait = None;
         self.last_decoded_pts_us = -1;
         self.decoded_frame_idx = 0;
         self.pending_hdr_meta.clear();

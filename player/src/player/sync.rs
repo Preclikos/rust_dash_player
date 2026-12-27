@@ -1434,7 +1434,7 @@ pub(super) async fn av_sync_handler<V: VideoSink, A: AudioSink>(
     stats: Arc<StatsState>,
     pipeline_live: Arc<AtomicBool>,
     rebuild_reason: Arc<StdMutex<BufferingReason>>,
-) {
+) -> Option<PrematureEnd> {
     // Opening Buffering, tagged with WHY this pipeline is being built, so a
     // consumer can show a spinner for a cold start or a deliberate switch and
     // stay quiet for churn it did not ask for. Consumed here: the next build
@@ -1504,7 +1504,7 @@ pub(super) async fn av_sync_handler<V: VideoSink, A: AudioSink>(
         _ = video_ready.notified() => {}
         _ = stop.notified() => {
             stop.notify_waiters();
-            return;
+            return None;
         }
     }
     log::debug!("[av_sync] video_ready passed (seek_offset={}ms)", seek_offset.as_millis());
@@ -1524,7 +1524,7 @@ pub(super) async fn av_sync_handler<V: VideoSink, A: AudioSink>(
         }
         _ = stop.notified() => {
             stop.notify_waiters();
-            return;
+            return None;
         }
     }
     // The PCM output stays paused until `audio_sync_loop` has queued a short
@@ -1582,7 +1582,7 @@ pub(super) async fn av_sync_handler<V: VideoSink, A: AudioSink>(
                 _ = crate::rt::sleep(Duration::from_millis(4)) => {}
                 _ = stop.notified() => {
                     stop.notify_waiters();
-                    return;
+                    return None;
                 }
             }
         }
@@ -1606,7 +1606,7 @@ pub(super) async fn av_sync_handler<V: VideoSink, A: AudioSink>(
     // Output -> media time map for this pipeline (identity unless a playback
     // rate other than 1.0 engages the stretcher).
     let rate_map = Arc::new(crate::time_stretch::RateMap::new(audio_sink.sample_rate()));
-    let (_, _) = tokio::join!(
+    let (video_end, audio_end) = tokio::join!(
         crate::rt::spawn(video_sync_loop(
             gen,
             start_time.clone(),
@@ -1648,8 +1648,9 @@ pub(super) async fn av_sync_handler<V: VideoSink, A: AudioSink>(
     // Positional gate: "both loops ended" is also what a silently dead
     // pipeline looks like (e.g. an outage path that slipped past the
     // supervisor). A genuine end plays out to the media duration, so
-    // anything that stops well short of it is reported as a network error
-    // instead of a fake EndOfStream.
+    // anything that stops well short of it goes back to the play loop, which
+    // resumes there (see `PrematureEnd`) instead of a fake EndOfStream.
+    let mut premature = None;
     if !stop_flag.load(Ordering::Relaxed) {
         const PREMATURE_END_GUARD_MS: u64 = 10_000;
         let pos = end_position.load(Ordering::Relaxed);
@@ -1657,23 +1658,140 @@ pub(super) async fn av_sync_handler<V: VideoSink, A: AudioSink>(
         if dur == 0 || pos + PREMATURE_END_GUARD_MS >= dur {
             let _ = events.send(PlayerEvent::EndOfStream);
         } else {
+            // A loop that panicked looks like one that ran out of frames.
+            for (what, end) in [("video", video_end), ("audio", audio_end)] {
+                if let Err(e) = end {
+                    stats_end.debug.log("end", format!("{what} sync loop died: {e}"));
+                }
+            }
             let trace = end_trace(&stats_end, 800);
-            log::error!(
-                "[av_sync] stream ended prematurely at {}ms of {}ms — reporting as network error; trace: {}",
-                pos, dur, trace
-            );
-            let _ = events.send(PlayerEvent::Error {
-                kind: PlayerErrorKind::Network,
-                detail: format!(
-                    "stream ended prematurely at {}s of {}s (network outage?) | {}",
-                    pos / 1000,
-                    dur / 1000,
-                    trace
-                ),
-            });
+            log::error!("[av_sync] stream ended prematurely at {}ms of {}ms; trace: {}", pos, dur, trace);
+            premature = Some(PrematureEnd { position_ms: pos, duration_ms: dur, trace });
         }
     }
     stop.notify_waiters();
+    premature
+}
+
+/// The pipeline ran out well short of the media's end although nobody stopped
+/// it and no error was raised.
+pub(super) struct PrematureEnd {
+    pub(super) position_ms: u64,
+    pub(super) duration_ms: u64,
+    /// See [`end_trace`].
+    pub(super) trace: String,
+}
+
+impl PrematureEnd {
+    /// Detail of the event the host gets; `outcome` says what the player did.
+    pub(super) fn detail(&self, outcome: &str) -> String {
+        format!(
+            "stream ended prematurely at {}s of {}s ({outcome}) | {}",
+            self.position_ms / 1000,
+            self.duration_ms / 1000,
+            self.trace
+        )
+    }
+}
+
+/// How often playback may resume by itself after a [`PrematureEnd`] around the
+/// same place before it is reported as an error.
+pub(super) struct ResumeBudget {
+    spent: u32,
+    last_position_ms: u64,
+}
+
+impl ResumeBudget {
+    pub(super) const MAX: u32 = 3;
+    /// Playback that got this far from the last premature end has recovered.
+    const RESET_MS: u64 = 30_000;
+
+    pub(super) fn new() -> Self {
+        Self { spent: 0, last_position_ms: 0 }
+    }
+
+    /// The number of this attempt, or `None` when they are used up.
+    pub(super) fn take(&mut self, position_ms: u64) -> Option<u32> {
+        if position_ms.abs_diff(self.last_position_ms) > Self::RESET_MS {
+            self.spent = 0;
+        }
+        self.last_position_ms = position_ms;
+        if self.spent >= Self::MAX {
+            return None;
+        }
+        self.spent += 1;
+        Some(self.spent)
+    }
+}
+
+/// Ask the play loop to rebuild the pipeline at `target`, the way a seek does,
+/// unless the generation was stopped meanwhile (`epoch` is the stop epoch it
+/// started with). A seek that is already pending wins. Returns whether a
+/// rebuild follows.
+pub(super) async fn request_resume(
+    target: Duration,
+    epoch: u64,
+    stop_epoch: &std::sync::atomic::AtomicU64,
+    seek_target: &tokio::sync::RwLock<Option<Duration>>,
+    stop_flag: &AtomicBool,
+) -> bool {
+    let mut slot = seek_target.write().await;
+    if stop_epoch.load(Ordering::SeqCst) != epoch {
+        return false;
+    }
+    if slot.is_none() {
+        *slot = Some(target);
+    }
+    stop_flag.store(true, Ordering::Relaxed);
+    true
+}
+
+#[cfg(test)]
+mod premature_end_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+    use tokio::sync::RwLock;
+
+    #[test]
+    fn a_stream_that_keeps_ending_at_one_place_is_given_up() {
+        let mut b = ResumeBudget::new();
+        assert_eq!(b.take(6_000), Some(1));
+        assert_eq!(b.take(6_500), Some(2));
+        assert_eq!(b.take(7_000), Some(3));
+        assert_eq!(b.take(7_000), None);
+    }
+
+    #[test]
+    fn playing_on_restores_the_budget() {
+        let mut b = ResumeBudget::new();
+        for _ in 0..ResumeBudget::MAX {
+            b.take(6_000);
+        }
+        assert_eq!(b.take(40_000), Some(1));
+    }
+
+    #[tokio::test]
+    async fn resumes_where_it_ended() {
+        let (epoch, target, flag) = (AtomicU64::new(4), RwLock::new(None), AtomicBool::new(false));
+        assert!(request_resume(Duration::from_secs(6), 4, &epoch, &target, &flag).await);
+        assert_eq!(*target.read().await, Some(Duration::from_secs(6)));
+        assert!(flag.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_player_stays_stopped() {
+        let (epoch, target, flag) = (AtomicU64::new(5), RwLock::new(None), AtomicBool::new(false));
+        assert!(!request_resume(Duration::from_secs(6), 4, &epoch, &target, &flag).await);
+        assert_eq!(*target.read().await, None);
+    }
+
+    #[tokio::test]
+    async fn a_pending_seek_wins() {
+        let seek = Some(Duration::from_secs(90));
+        let (epoch, target, flag) = (AtomicU64::new(4), RwLock::new(seek), AtomicBool::new(true));
+        assert!(request_resume(Duration::from_secs(6), 4, &epoch, &target, &flag).await);
+        assert_eq!(*target.read().await, seek);
+    }
 }
 
 

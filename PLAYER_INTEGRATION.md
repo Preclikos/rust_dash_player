@@ -360,7 +360,7 @@ Implemented exactly as originally specced — summary:
 | `Paused` | `pause()` | |
 | `Position` | ≤ 4 Hz | `position`, `duration`, `buffered_ahead_secs`, `bandwidth_bps` |
 | `TrackChanged` | selection or ABR switch | `TrackKind`, `TrackInfo` |
-| `GlitchRecovered` | recovered hiccup | detail |
+| `GlitchRecovered` | the stream ended in the middle of the title and playback resumes there by itself; not fatal, report `detail` | detail |
 | `SubtitleTrackFailed` | the selected subtitle track's file (or an essential font) did not load; not fatal, playback goes on without it | `representation_id`, `PlayerErrorKind`, detail |
 | `Stats` | ≤ 1 Hz | see below |
 | `EndOfStream` | natural end only (never on errors) | |

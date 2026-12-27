@@ -394,6 +394,9 @@ pub(super) fn decoder_error(
     }
 }
 
+/// Pause between two offers of a sample the decoder has no room for.
+const INPUT_RETRY: std::time::Duration = std::time::Duration::from_millis(2);
+
 pub(super) async fn video_decoder_task(
     mut receiver: Receiver<DataSegment>,
     sender: Sender<DecodedVideoFrame>,
@@ -612,27 +615,41 @@ pub(super) async fn video_decoder_task(
             // pool filled (#23 backpressure variant: produced>0, dequeue_input
             // stall forever, video starves). Draining first keeps the codec's
             // output pool flowing so submit doesn't wedge.
-            if !drain_video_decoder(
-                &mut decoder,
-                &mut reorder_buf,
-                reorder_depth,
-                &splice,
-                &mut first_frame_signaled,
-                &video_ready,
-                &stats,
-                &sender,
-                &stop_flag,
-            )
-            .await?
-            {
-                log_decode_end(&stats, "frame channel closed or stop (drain)", last_segment);
-                return Ok(());
-            }
-
-            {
-                let _p = crate::prof::Timer::new(&crate::prof::VIDEO_SUBMIT);
-                if let Err(e) = decoder.submit(sample_data, pts_us) {
-                    return Err(decoder_error(&**decoder, "decoder submit", e));
+            //
+            // The same holds while the codec refuses the sample: frames it
+            // finishes in the meantime must keep coming out, or a small output
+            // pool (4K on Amlogic/MediaTek TVs) fills up with frames nobody
+            // pulls and the codec never takes input again.
+            loop {
+                if !drain_video_decoder(
+                    &mut decoder,
+                    &mut reorder_buf,
+                    reorder_depth,
+                    &splice,
+                    &mut first_frame_signaled,
+                    &video_ready,
+                    &stats,
+                    &sender,
+                    &stop_flag,
+                )
+                .await?
+                {
+                    log_decode_end(&stats, "frame channel closed or stop (drain)", last_segment);
+                    return Ok(());
+                }
+                let taken = {
+                    let _p = crate::prof::Timer::new(&crate::prof::VIDEO_SUBMIT);
+                    decoder.try_submit(sample_data, pts_us)
+                };
+                match taken {
+                    Ok(true) => break,
+                    Ok(false) => {}
+                    Err(e) => return Err(decoder_error(&**decoder, "decoder submit", e)),
+                }
+                crate::rt::sleep(INPUT_RETRY).await;
+                if stop_flag.load(Ordering::Relaxed) {
+                    log_decode_end(&stats, "stop flag while the decoder was full", last_segment);
+                    return Ok(());
                 }
             }
             breathe!(decoder, stop_flag);
@@ -1026,6 +1043,84 @@ mod tests {
         assert_eq!(signed_composition_offset((1i64 << 32) - 1001), -1001);
         // Already-correct negatives (a fixed re_mp4) pass through.
         assert_eq!(signed_composition_offset(-1), -1);
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    /// A codec with a single output buffer: while a finished frame sits in it,
+    /// input is refused. The frame is finished only after a refusal, i.e. while
+    /// the caller is already waiting, which is where a blocking submit hung.
+    struct OneBufferDecoder {
+        decoding: Option<i64>,
+        finished: Option<i64>,
+    }
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    impl HwVideoDecoder for OneBufferDecoder {
+        fn configure(&mut self, _params: VideoDecoderParams) -> Result<(), crate::decoders::DecoderError> {
+            Ok(())
+        }
+        fn submit(&mut self, _sample: &[u8], _pts_us: i64) -> Result<(), crate::decoders::DecoderError> {
+            Err("submit would wait forever".into())
+        }
+        fn try_submit(&mut self, _sample: &[u8], pts_us: i64) -> Result<bool, crate::decoders::DecoderError> {
+            if self.decoding.is_none() && self.finished.is_none() {
+                self.decoding = Some(pts_us);
+                return Ok(true);
+            }
+            if self.finished.is_none() {
+                self.finished = self.decoding.take();
+            }
+            Ok(false)
+        }
+        fn try_recv(&mut self) -> Result<Option<DecodedVideoFrame>, crate::decoders::DecoderError> {
+            Ok(self.finished.take().map(|pts_us| DecodedVideoFrame {
+                pts_us,
+                width: 16,
+                height: 16,
+                native: crate::decoders::PlatformFrame::FfmpegVideo(Arc::new(ffmpeg_next::frame::Video::empty())),
+                desired_present_ns: 0,
+                color: Default::default(),
+                hdr_meta: None,
+            }))
+        }
+        fn is_direct(&self) -> bool {
+            true
+        }
+        fn signal_end_of_stream(&mut self) {
+            self.finished = self.finished.take().or(self.decoding.take());
+        }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[tokio::test]
+    async fn frames_finished_while_the_codec_refuses_input_are_collected() {
+        let (seg_tx, seg_rx) = tokio::sync::mpsc::channel(4);
+        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(16);
+        let data = packaged_segment(None);
+        seg_tx.send(DataSegment { id: 0, data: data.into() }).await.unwrap();
+        drop(seg_tx);
+        let task = video_decoder_task(
+            seg_rx,
+            frame_tx,
+            Box::new(OneBufferDecoder { decoding: None, finished: None }),
+            None,
+            Vec::new(),
+            Arc::new(Notify::new()),
+            None,
+            Arc::new(StatsState::default()),
+            Arc::new(AtomicBool::new(false)),
+            None,
+            None,
+            Arc::new(AtomicUsize::new(usize::MAX)),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the decode loop hung on a full codec")
+            .expect("decode");
+        let mut pts = Vec::new();
+        while let Some(f) = frame_rx.recv().await {
+            pts.push(f.pts_us);
+        }
+        assert_eq!(pts.len(), 3, "every sample came out: {pts:?}");
     }
 
     struct NullDecoder;

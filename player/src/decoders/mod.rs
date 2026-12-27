@@ -23,6 +23,8 @@ pub mod ffmpeg_audio;
 pub mod ffmpeg_hw;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod input_wait;
 #[cfg(target_os = "android")]
 pub mod window_clear;
 #[cfg(target_os = "android")]
@@ -458,6 +460,16 @@ pub trait HwVideoDecoder: Send {
     /// (length-prefixed NALU format, CENC-decrypted). Each decoder impl handles
     /// the format conversion (Annex-B etc.) internally.
     fn submit(&mut self, sample: &[u8], pts_us: i64) -> Result<(), DecoderError>;
+
+    /// [`submit`](Self::submit) without waiting: `Ok(false)` = the decoder
+    /// takes no input right now and `sample` was NOT queued. The caller pulls
+    /// the finished frames ([`try_recv`](Self::try_recv)) and offers the same
+    /// sample again. A decoder whose output buffers are a small fixed pool
+    /// needs that: waiting inside `submit`, on the task that also pulls its
+    /// output, leaves finished frames in the pool and can stop it for good.
+    fn try_submit(&mut self, sample: &[u8], pts_us: i64) -> Result<bool, DecoderError> {
+        self.submit(sample, pts_us).map(|()| true)
+    }
 
     /// Pull the next decoded frame, if one is ready. Non-blocking: returns
     /// `Ok(None)` when the decoder hasn't produced a frame yet. `pts_us` in
