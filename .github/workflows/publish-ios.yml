@@ -36,6 +36,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/conformance/require-green.sh "${{ github.sha }}"
 
+      - name: Keep target between runs
+        run: bash scripts/ci/keep-target.sh ios
+
       # Make the toolchain the build actually used visible in the log, and fail
       # loudly if rustup is not in charge: rust-toolchain.toml only binds the
       # version when cargo comes from rustup, so a system rust on a runner would

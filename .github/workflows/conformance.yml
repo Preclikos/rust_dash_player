@@ -40,6 +40,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Keep target between runs
+        run: bash scripts/ci/keep-target.sh conformance
+
       - name: Ensure rust toolchain
         run: |
           set -e
@@ -96,6 +99,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+
+      - name: Keep target between runs
+        run: bash scripts/ci/keep-target.sh conformance
 
       - name: Ensure rust toolchain
         run: |

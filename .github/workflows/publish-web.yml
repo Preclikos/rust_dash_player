@@ -43,6 +43,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/conformance/require-green.sh "${{ github.sha }}"
 
+      - name: Keep target between runs
+        run: bash scripts/ci/keep-target.sh web
+
       - name: Ensure rust toolchain
         run: |
           set -e

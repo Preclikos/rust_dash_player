@@ -14,13 +14,6 @@ name: unit-tests
 
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - "player/**"
-      - "bridge/**"
-      - "Cargo.lock"
-      - "Cargo.toml"
-      - ".github/workflows/unit-tests.yml"
   push:
     branches: [master]
     paths:
@@ -36,6 +29,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+
+      - name: Keep target between runs
+        run: bash scripts/ci/keep-target.sh unit-tests
 
       - name: Ensure rust toolchain
         run: |
