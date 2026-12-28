@@ -3,6 +3,10 @@
 //! The crate root is declarations and the public surface only; the player
 //! itself and its pipeline live in [`player`].
 
+// The futures around the wgpu renderer nest deeper than the default 128 when
+// rustc proves them `Send`; newer compilers make that an error.
+#![recursion_limit = "256"]
+
 mod abr;
 mod player;
 #[cfg(test)]
