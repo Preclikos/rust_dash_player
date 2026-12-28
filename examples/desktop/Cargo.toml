@@ -25,7 +25,7 @@ windows = { version = "0.62", features = ["Win32_System_Power"] }
 x11 = "2.20.0"
 wayland-client = "0.31.8"
 
-# macOS: IOKit pro IOPMAssertionCreateWithName (zabrání usnutí displeje).
+# macOS: IOKit for IOPMAssertionCreateWithName (keeps the display awake).
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 core-foundation-sys = "0.8"

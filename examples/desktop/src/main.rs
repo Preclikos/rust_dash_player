@@ -268,8 +268,8 @@ mod platform {
     }
 }
 
-// macOS: IOPMAssertionCreateWithName drží display zapnutý.
-// Assertion existuje dokud žije proces; OS ji uvolní při exitu.
+// macOS: IOPMAssertionCreateWithName keeps the display on. The assertion
+// lives as long as the process; the OS releases it on exit.
 #[cfg(target_os = "macos")]
 mod platform {
     use core_foundation::base::TCFType;

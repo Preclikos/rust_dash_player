@@ -202,9 +202,9 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # CVMetalTextureCache → MTLTextures → wgpu::Texture via
 # wgpu_hal::metal::Device::texture_from_raw.
 #
-# Verze objc2 jsou pinnuté tak, aby přesně odpovídaly těm, které používá wgpu
-# fork — jinak `Retained<ProtocolObject<dyn MTLTexture>>` co vyrobíme nesedne
-# do signature `texture_from_raw`.
+# The objc2 versions are pinned to exactly those the wgpu fork uses; otherwise
+# our `Retained<ProtocolObject<dyn MTLTexture>>` does not fit the signature of
+# `texture_from_raw`.
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 # CLOCK_MONOTONIC: the sync loop's present stamps and the direct-mode timebase
 # anchor must read the same clock.
