@@ -5,9 +5,9 @@ members = [
     "platform/android", # JNI cdylib → librustplayer.so (consumed by the :rustplayer AAR)
     "platform/ios",     # FFI staticlib → RustPlayerFFI.xcframework
     "platform/web",     # wasm-bindgen cdylib → rustplayer.js + rustplayer_bg.wasm (npm/web)
-    "platform/tizen/player", # wasm-bindgen cdylib, MSE + EME output for Tizen TVs (no WebCodecs)
-    "platform/tizen/selftest", # wasm toolchain self-test for the TV's engine
-    "platform/tizen/ass",      # the ASS renderer as a second wasm (Tizen, loaded in a Worker)
+    "platform/webtv/player", # wasm-bindgen cdylib, MSE + EME output for web TVs: Tizen, webOS (no WebCodecs)
+    "platform/webtv/selftest", # wasm toolchain self-test for the TV's engine
+    "platform/webtv/ass",      # the ASS renderer as a second wasm (web TVs, loaded in a Worker)
     "examples/desktop", # winit desktop smoke test / reference consumer
 ]
 resolver = "2"

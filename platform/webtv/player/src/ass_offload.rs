@@ -1,10 +1,10 @@
-//! ASS frames rendered by the second module (`platform/tizen/ass`) in a
+//! ASS frames rendered by the second module (`platform/webtv/ass`) in a
 //! Worker. The main module is built without the ASS renderer (a third of
 //! its code — seconds of compile time on a TV), so this is the only way an
 //! ASS frame gets drawn here.
 //!
 //! The Worker is started on the first ASS script, by the JS loader
-//! (`RustPlayerTizen.startAssWorker()`): the host gates every code request
+//! (`RustPlayerWebTv.startAssWorker()`): the host gates every code request
 //! (a token appended to the URL by the page's fetch/XHR hook), so the
 //! worker script and the wasm are fetched on the page and the Worker runs
 //! from a Blob URL — a plain `new Worker(url)` / `importScripts` would
@@ -41,20 +41,20 @@ struct Shared {
     on_message: RefCell<Option<Closure<dyn FnMut(web_sys::MessageEvent)>>>,
 }
 
-pub struct TizenAssOffload(Rc<Shared>);
+pub struct WebTvAssOffload(Rc<Shared>);
 
 // SAFETY: wasm32 without threads: one thread, so the JS handles inside are
 // never touched from another.
-unsafe impl Send for TizenAssOffload {}
-unsafe impl Sync for TizenAssOffload {}
+unsafe impl Send for WebTvAssOffload {}
+unsafe impl Sync for WebTvAssOffload {}
 
 fn get(obj: &JsValue, key: &str) -> Option<JsValue> {
     Reflect::get(obj, &JsValue::from_str(key)).ok().filter(|v| !v.is_undefined() && !v.is_null())
 }
 
-impl TizenAssOffload {
+impl WebTvAssOffload {
     pub fn new() -> Self {
-        TizenAssOffload(Rc::new(Shared {
+        WebTvAssOffload(Rc::new(Shared {
             state: Cell::new(State::Idle),
             worker: RefCell::new(None),
             queue: RefCell::new(Vec::new()),
@@ -82,11 +82,11 @@ impl TizenAssOffload {
         }
         self.0.state.set(State::Loading);
         let start = web_sys::window()
-            .and_then(|w| get(&w, "RustPlayerTizen"))
+            .and_then(|w| get(&w, "RustPlayerWebTv"))
             .and_then(|api| get(&api, "startAssWorker").map(|f| (api, f)))
             .and_then(|(api, f)| f.dyn_into::<js_sys::Function>().ok().map(|f| (api, f)));
         let Some((api, start)) = start else {
-            Self::fail(&self.0, "RustPlayerTizen.startAssWorker missing");
+            Self::fail(&self.0, "RustPlayerWebTv.startAssWorker missing");
             return;
         };
         let promise = match start.call0(&api).map(|p| p.dyn_into::<js_sys::Promise>()) {
@@ -154,7 +154,7 @@ fn post(worker: &web_sys::Worker, msg: &Object, transfer: Option<&js_sys::Array>
     }
 }
 
-impl AssOffload for TizenAssOffload {
+impl AssOffload for WebTvAssOffload {
     fn available(&self) -> bool {
         self.0.state.get() != State::Failed
     }

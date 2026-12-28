@@ -10,7 +10,7 @@ edition = "2021"
 
 [features]
 default = ["ass-render"]
-# Forwarded to the player (see player/Cargo.toml); the Tizen build turns it off.
+# Forwarded to the player (see player/Cargo.toml); the web TV build turns it off.
 ass-render = ["player/ass-render"]
 
 [dependencies]

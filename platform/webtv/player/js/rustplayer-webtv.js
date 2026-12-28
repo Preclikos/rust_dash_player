@@ -1,9 +1,9 @@
-// RustPlayerTizen: the engine's MSE + EME player for TVs without WebCodecs.
-// Load polyfills.js and pkg/rustplayer_tizen.js (wasm-bindgen, no-modules)
+// RustPlayerWebTv: the engine's MSE + EME player for TVs without WebCodecs.
+// Load polyfills.js and pkg/rustplayer_webtv.js (wasm-bindgen, no-modules)
 // first. ES5 on purpose (Chromium 56+).
 //
-//   RustPlayerTizen.load(baseUrl).then(function () {
-//     var p = RustPlayerTizen.create(videoEl, canvasEl, {
+//   RustPlayerWebTv.load(baseUrl).then(function () {
+//     var p = RustPlayerWebTv.create(videoEl, canvasEl, {
 //       onEvent: function (json) { ... },              // unified event JSON
 //       intercept: function (url, kind) { ... },       // optional: {url, headers} | {unavailable}
 //       resolveKey: function (kidHex) { ... }          // optional: keyHex (or a promise)
@@ -91,7 +91,7 @@
       if (loading) { return loading; }
       var wb = glue();
       if (typeof wb !== 'function') {
-        return Promise.reject(new Error('rustplayer_tizen.js (wasm-bindgen glue) is not loaded'));
+        return Promise.reject(new Error('rustplayer_webtv.js (wasm-bindgen glue) is not loaded'));
       }
       var base = baseUrl || '';
       if (base && base.charAt(base.length - 1) !== '/') { base += '/'; }
@@ -103,9 +103,9 @@
         api.stages[name] = Math.round(performance.now() - t0);
         if (g.console) { console.log('[rustplayer] load stage ' + name + ' +' + api.stages[name] + ' ms'); }
       };
-      var key = g.RP_BUNDLE_VERSION ? 'rustplayer_tizen@' + g.RP_BUNDLE_VERSION : null;
+      var key = g.RP_BUNDLE_VERSION ? 'rustplayer_webtv@' + g.RP_BUNDLE_VERSION : null;
       var fresh = function () {
-        return fetch(base + 'pkg/rustplayer_tizen_bg.wasm').then(function (r) {
+        return fetch(base + 'pkg/rustplayer_webtv_bg.wasm').then(function (r) {
           if (!r.ok) { throw new Error('wasm HTTP ' + r.status); }
           return r.arrayBuffer();
         }).then(function (buf) {
@@ -130,14 +130,14 @@
         return wb({ module_or_path: mod });
       }).then(function () {
         stage('instantiated');
-        api.TizenPlayer = wb.TizenPlayer;
+        api.WebTvPlayer = wb.WebTvPlayer;
         return api;
       });
       return loading;
     },
     create: function (video, canvas, host) {
-      if (!api.TizenPlayer) { throw new Error('RustPlayerTizen.load() first'); }
-      return new api.TizenPlayer(video, canvas || null, host || {});
+      if (!api.WebTvPlayer) { throw new Error('RustPlayerWebTv.load() first'); }
+      return new api.WebTvPlayer(video, canvas || null, host || {});
     },
     // The ASS renderer module in a Worker (called by the player on the first
     // ASS track). Everything is fetched here, through the page's fetch — the
@@ -150,8 +150,8 @@
       var t0 = performance.now();
       assWorker = Promise.all([
         fetch(loadedBase + 'polyfills.js').then(text),
-        fetch(loadedBase + 'pkg/rustplayer_tizen_ass.js').then(text),
-        fetch(loadedBase + 'pkg/rustplayer_tizen_ass_bg.wasm').then(function (r) {
+        fetch(loadedBase + 'pkg/rustplayer_webtv_ass.js').then(text),
+        fetch(loadedBase + 'pkg/rustplayer_webtv_ass_bg.wasm').then(function (r) {
           if (!r.ok) { throw new Error('HTTP ' + r.status + ' ass wasm'); }
           return r.arrayBuffer();
         })
@@ -180,5 +180,5 @@
     memoryStats: function () { return glue().memoryStats(); },
     setLogLevel: function (level) { glue().setLogLevel(level); }
   };
-  g.RustPlayerTizen = api;
+  g.RustPlayerWebTv = api;
 })(typeof window !== 'undefined' ? window : this);

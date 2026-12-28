@@ -100,7 +100,7 @@ chardetng = "1.0"
 default = ["ass-render"]
 # The ASS renderer (shaping, outlines, rasterization: harfrust, skrifa, zeno —
 # a third of the wasm code). Off, ASS frames render only through an
-# `AssOffload` (the Tizen build loads the renderer as a second module, in a
+# `AssOffload` (the web TV build loads the renderer as a second module, in a
 # Worker, on the first ASS track).
 ass-render = []
 

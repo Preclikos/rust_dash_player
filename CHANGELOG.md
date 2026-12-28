@@ -20,6 +20,13 @@ pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 - **A manifest without picture size plays.** The size comes from the stream
   (SPS) instead of 0x0.
 
+### Web TVs (Tizen, webOS)
+
+- **Renamed from `tizen` to `webtv`**, as webOS runs the same build. The
+  directory is `platform/webtv`, the files `rustplayer-webtv.js` and
+  `pkg/rustplayer_webtv*`, the global `RustPlayerWebTv` and its class
+  `WebTvPlayer`. Hosts have to follow when they move to this version.
+
 ### Android
 
 - **A held picture is not a stuck decoder.** While the picture is paused or

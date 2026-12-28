@@ -1,5 +1,5 @@
-// Demo / test harness for RustPlayerTizen, for the TV (remote) and desktop
-// Chrome (keyboard). ES5. Loaded by the Tizen shell from manifest.json, or
+// Demo / test harness for RustPlayerWebTv, for the TV (remote) and desktop
+// Chrome (keyboard). ES5. Loaded by the TV shell from manifest.json, or
 // by demo.html on a desktop.
 //
 // Config (all optional) from window.RP_DEMO or the query string:
@@ -111,7 +111,7 @@
   }
 
   function start() {
-    var ts = RustPlayerTizen.testStream();
+    var ts = RustPlayerWebTv.testStream();
     var opts = {
       startPositionMs: cfg.start ? +cfg.start : undefined,
       startPaused: cfg.paused === '1',
@@ -128,7 +128,7 @@
       opts.clearKeys = ts.clearKeys;
     }
     var c0 = performance.now();
-    player = RustPlayerTizen.create(video, canvas, {
+    player = RustPlayerWebTv.create(video, canvas, {
       onEvent: onEvent,
       onStage: function (name, ms) { log('stage ' + name + ' +' + Math.round(ms - c0) + ' ms after create'); },
       intercept: g.RP_INTERCEPT || undefined,
@@ -256,8 +256,8 @@
     if (player && hudOn) { hud.textContent = player.debugText(); }
   }, 500);
 
-  RustPlayerTizen.load(base).then(function () {
-    if (cfg.log) { RustPlayerTizen.setLogLevel(cfg.log); }
+  RustPlayerWebTv.load(base).then(function () {
+    if (cfg.log) { RustPlayerWebTv.setLogLevel(cfg.log); }
     start();
     if (cfg.script) { runScript(cfg.script); }
   }, function (e) {

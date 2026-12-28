@@ -1,17 +1,17 @@
 [package]
-name = "tizen-selftest"
+name = "webtv-selftest"
 version = "0.1.0"
 edition = "2021"
 
 [lib]
 # Self-test of the wasm toolchain on the TV's engine (Chromium 56-63 on
 # 32-bit ARM): integer/float/formatting/memory results vs. the values the
-# same code produces natively. Built exactly like bridge-tizen.
+# same code produces natively. Built exactly like bridge-webtv.
 crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 
 [[bin]]
-# `cargo run -p tizen-selftest` prints the expected results (native).
+# `cargo run -p webtv-selftest` prints the expected results (native).
 name = "selftest-expected"
 path = "src/main.rs"
 

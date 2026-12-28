@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Build the Tizen MSE player bundle into platform/tizen/player-dist/ — the
+# Build the web TV (MSE) player bundle into platform/webtv/player-dist/ — the
 # Linux / CI twin of build.ps1, producing the same layout:
 #
 #   manifest.json (test app), manifest-demo.json, version.js,
-#   pkg/rustplayer_tizen{.js,_bg.wasm}, polyfills.js, rustplayer-tizen.js,
+#   pkg/rustplayer_webtv{.js,_bg.wasm}, polyfills.js, rustplayer-webtv.js,
 #   test.*, demo.*, selftest/, assets/ (with --ass-dir)
 #
-# Usage: platform/tizen/player/build.sh [--dev] [--opt z|s|3] [--ass-dir DIR] [--audio-asset-dir DIR]
+# Usage: platform/webtv/player/build.sh [--dev] [--opt z|s|3] [--ass-dir DIR] [--audio-asset-dir DIR]
 #
 # Requirements: bash, curl, tar, sha256sum, node (>= 18), rustup. Everything
 # else is pinned below and fetched once into $RP_TOOL_CACHE
-# (default ~/.cache/rustplayer-tizen-tools), verified by SHA-256:
+# (default ~/.cache/rustplayer-webtv-tools), verified by SHA-256:
 #   * Rust nightly $NIGHTLY with rust-src (for -Zbuild-std): the TVs need MVP
 #     wasm, and current std is prebuilt with sign-ext / bulk-memory /
 #     non-trapping-fptoint / reference-types;
@@ -45,10 +45,10 @@ BINARYEN_URL="https://github.com/WebAssembly/binaryen/releases/download/version_
 BINARYEN_SHA256=0290c3779fedf592b8da0ded3032ff55c41a2b7bfa2d6bf7b7bac6f0e6e28963
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-TIZEN="$(dirname "$HERE")"
-ROOT="$(cd "$TIZEN/../.." && pwd)"
-DIST="$TIZEN/player-dist"
-CACHE="${RP_TOOL_CACHE:-$HOME/.cache/rustplayer-tizen-tools}"
+WEBTV="$(dirname "$HERE")"
+ROOT="$(cd "$WEBTV/../.." && pwd)"
+DIST="$WEBTV/player-dist"
+CACHE="${RP_TOOL_CACHE:-$HOME/.cache/rustplayer-webtv-tools}"
 mkdir -p "$CACHE"
 
 # --- pinned tools -------------------------------------------------------------
@@ -127,19 +127,19 @@ build_wasm() { # package lib-name out-dir out-name
   node "$HERE/scripts/check-wasm-mvp.mjs" "$wasm"
 }
 
-build_wasm bridge-tizen rustplayer_tizen "$DIST/pkg" rustplayer_tizen
+build_wasm bridge-webtv rustplayer_webtv "$DIST/pkg" rustplayer_webtv
 # The ASS renderer, a second module loaded in a Worker on the first ASS track
 # (built on its own: the main module above has the player's ass-render off).
-build_wasm tizen-ass rustplayer_tizen_ass "$DIST/pkg-ass" rustplayer_tizen_ass
-mv "$DIST/pkg-ass/rustplayer_tizen_ass.js" "$DIST/pkg-ass/rustplayer_tizen_ass_bg.wasm" "$DIST/pkg/"
+build_wasm webtv-ass rustplayer_webtv_ass "$DIST/pkg-ass" rustplayer_webtv_ass
+mv "$DIST/pkg-ass/rustplayer_webtv_ass.js" "$DIST/pkg-ass/rustplayer_webtv_ass_bg.wasm" "$DIST/pkg/"
 rm -rf "$DIST/pkg-ass"
-build_wasm tizen-selftest tizen_selftest "$DIST/selftest/pkg" tizen_selftest
+build_wasm webtv-selftest webtv_selftest "$DIST/selftest/pkg" webtv_selftest
 
 # --- JS, manifests, assets ------------------------------------------------------
 cp "$HERE"/js/* "$DIST/"
-cp "$TIZEN"/player-test/* "$DIST/"
-cp "$TIZEN"/selftest/js/* "$DIST/selftest/"
-for f in polyfills.js rustplayer-tizen.js demo.js test.js selftest/selftest.js; do
+cp "$WEBTV"/player-test/* "$DIST/"
+cp "$WEBTV"/selftest/js/* "$DIST/selftest/"
+for f in polyfills.js rustplayer-webtv.js demo.js test.js selftest/selftest.js; do
   node "$HERE/scripts/check-js-es2017.mjs" "$DIST/$f"
 done
 
@@ -159,13 +159,13 @@ const fs = require('fs');
 const path = require('path');
 const dist = process.env.DIST, version = process.env.VERSION;
 const write = (f, o) => fs.writeFileSync(path.join(dist, f), JSON.stringify(o, null, 2));
-const common = ['version.js', 'polyfills.js', 'pkg/rustplayer_tizen.js', 'rustplayer-tizen.js'];
+const common = ['version.js', 'polyfills.js', 'pkg/rustplayer_webtv.js', 'rustplayer-webtv.js'];
 const manifest = (styles, scripts) => ({ version, remoteLog: true, devReloadMs: 2000, styles, scripts });
 fs.writeFileSync(path.join(dist, 'version.js'), `window.RP_BUNDLE_VERSION = '${version}';\n`);
 fs.writeFileSync(path.join(dist, 'selftest/version.js'), `window.RP_BUNDLE_VERSION = '${version}';\n`);
 write('manifest.json', manifest(['test.css'], [...common, 'test.js']));
 write('manifest-demo.json', manifest(['demo.css'], [...common, 'demo.js']));
-write('selftest/manifest.json', manifest([], ['version.js', 'pkg/tizen_selftest.js', 'selftest.js']));
+write('selftest/manifest.json', manifest([], ['version.js', 'pkg/webtv_selftest.js', 'selftest.js']));
 const assets = path.join(dist, 'assets');
 if (fs.existsSync(assets)) {
   const list = fs.readdirSync(assets).filter((f) => f.endsWith('.ass')).map((file) => ({

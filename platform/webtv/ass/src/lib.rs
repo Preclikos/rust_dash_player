@@ -1,7 +1,7 @@
-//! The ASS renderer as its own module, for the Tizen player: the main
+//! The ASS renderer as its own module, for the web TV player: the main
 //! module is built without it (`player` feature `ass-render` off) and hands
-//! every ASS frame to this one, running in a Worker (`bridge-tizen`'s
-//! `TizenAssOffload`). Frames come back flattened to RGBA — the TV's
+//! every ASS frame to this one, running in a Worker (`bridge-webtv`'s
+//! `WebTvAssOffload`). Frames come back flattened to RGBA — the TV's
 //! subtitle overlay is a 2D canvas, no GPU masks.
 //!
 //! On non-wasm targets this crate is empty.

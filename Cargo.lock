@@ -436,14 +436,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "bridge-tizen"
-version = "0.1.0"
+name = "bridge-web"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bridge",
  "console_error_panic_hook",
  "console_log",
- "dlmalloc",
  "hex",
  "js-sys",
  "log",
@@ -454,13 +453,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "bridge-web"
-version = "0.2.0"
+name = "bridge-webtv"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "bridge",
  "console_error_panic_hook",
  "console_log",
+ "dlmalloc",
  "hex",
  "js-sys",
  "log",
@@ -3943,26 +3943,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
-name = "tizen-ass"
-version = "0.1.0"
-dependencies = [
- "console_error_panic_hook",
- "console_log",
- "dlmalloc",
- "js-sys",
- "log",
- "player",
- "wasm-bindgen",
-]
-
-[[package]]
-name = "tizen-selftest"
-version = "0.1.0"
-dependencies = [
- "wasm-bindgen",
-]
-
-[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4473,6 +4453,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f5f280bbb2b287bc8e7de7e3852945a0ff50d1bbcb5ed42b6c7a568c546df171"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "webtv-ass"
+version = "0.1.0"
+dependencies = [
+ "console_error_panic_hook",
+ "console_log",
+ "dlmalloc",
+ "js-sys",
+ "log",
+ "player",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "webtv-selftest"
+version = "0.1.0"
+dependencies = [
+ "wasm-bindgen",
 ]
 
 [[package]]

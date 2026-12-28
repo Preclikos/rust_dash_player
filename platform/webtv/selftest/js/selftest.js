@@ -22,7 +22,7 @@
     x.send(JSON.stringify(report));
   }
   stage('script');
-  fetch(BASE + 'pkg/tizen_selftest_bg.wasm').then(function (r) { return r.arrayBuffer(); }).then(function (buf) {
+  fetch(BASE + 'pkg/webtv_selftest_bg.wasm').then(function (r) { return r.arrayBuffer(); }).then(function (buf) {
     report.wasmBytes = buf.byteLength;
     stage('fetched');
     return WebAssembly.compile(buf);

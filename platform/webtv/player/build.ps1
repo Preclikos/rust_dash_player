@@ -1,11 +1,11 @@
 #!/usr/bin/env pwsh
-# Build the Tizen MSE player into platform/tizen/player-dist/, the directory
-# the Tizen shell loads (serve it as RP_BASE):
+# Build the web TV (MSE) player into platform/webtv/player-dist/, the directory
+# the TV shell loads (serve it as RP_BASE):
 #
 #   manifest.json                 the test app (player-test/), devReloadMs 2000
 #   manifest-demo.json            the minimal demo instead (js/demo.js)
-#   pkg/rustplayer_tizen*.{js,wasm}  wasm-bindgen, no-modules
-#   polyfills.js, rustplayer-tizen.js   the JS API (global RustPlayerTizen)
+#   pkg/rustplayer_webtv*.{js,wasm}  wasm-bindgen, no-modules
+#   polyfills.js, rustplayer-webtv.js   the JS API (global RustPlayerWebTv)
 #   test.js/.css/.html, demo.js/.css/.html
 #   selftest/                     toolchain self-test (own manifest.json)
 #   assets/                       ASS files from -AssDir + index.json
@@ -44,8 +44,8 @@ param(
 # terminating error under 'Stop'. Exit codes are checked explicitly instead.
 $ErrorActionPreference = 'Continue'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$tizen = Split-Path -Parent $here
-$dist = Join-Path $tizen 'player-dist'
+$webtv = Split-Path -Parent $here
+$dist = Join-Path $webtv 'player-dist'
 Set-Location $here
 
 if (-not (Get-Command wasm-pack -ErrorAction SilentlyContinue)) {
@@ -100,19 +100,19 @@ function Build-Wasm([string]$crateDir, [string]$outDir, [string]$outName) {
     if ($LASTEXITCODE -ne 0) { throw "$outName wasm is not MVP-only" }
 }
 
-Build-Wasm '.' "$dist/pkg" 'rustplayer_tizen'
+Build-Wasm '.' "$dist/pkg" 'rustplayer_webtv'
 # The ASS renderer, a second module loaded in a Worker on the first ASS track
 # (built on its own: the main module above has the player's ass-render off).
-Build-Wasm '../ass' "$dist/pkg-ass" 'rustplayer_tizen_ass'
-Move-Item "$dist/pkg-ass/rustplayer_tizen_ass.js", "$dist/pkg-ass/rustplayer_tizen_ass_bg.wasm" "$dist/pkg/" -Force
+Build-Wasm '../ass' "$dist/pkg-ass" 'rustplayer_webtv_ass'
+Move-Item "$dist/pkg-ass/rustplayer_webtv_ass.js", "$dist/pkg-ass/rustplayer_webtv_ass_bg.wasm" "$dist/pkg/" -Force
 Remove-Item "$dist/pkg-ass" -Recurse -Force
-Build-Wasm '../selftest' "$dist/selftest/pkg" 'tizen_selftest'
+Build-Wasm '../selftest' "$dist/selftest/pkg" 'webtv_selftest'
 
 # JS: player API, demo, test app, self-test harness.
 Copy-Item js/* $dist -Force
 Copy-Item ../player-test/* $dist -Force
 Copy-Item ../selftest/js/* "$dist/selftest/" -Force
-foreach ($f in 'polyfills.js', 'rustplayer-tizen.js', 'demo.js', 'test.js', 'selftest/selftest.js') {
+foreach ($f in 'polyfills.js', 'rustplayer-webtv.js', 'demo.js', 'test.js', 'selftest/selftest.js') {
     node scripts/check-js-es2017.mjs "$dist/$f"
     if ($LASTEXITCODE -ne 0) { throw "$f uses syntax Chromium 63 cannot parse" }
 }
@@ -146,12 +146,12 @@ function Write-Manifest([string]$path, [string[]]$styles, [string[]]$scripts) {
         scripts     = @($scripts)
     } | ConvertTo-Json | ForEach-Object { [IO.File]::WriteAllText($path, $_) }
 }
-$common = @('version.js', 'polyfills.js', 'pkg/rustplayer_tizen.js', 'rustplayer-tizen.js')
+$common = @('version.js', 'polyfills.js', 'pkg/rustplayer_webtv.js', 'rustplayer-webtv.js')
 [IO.File]::WriteAllText("$dist/version.js", "window.RP_BUNDLE_VERSION = '$version';`n")
 [IO.File]::WriteAllText("$dist/selftest/version.js", "window.RP_BUNDLE_VERSION = '$version';`n")
 Write-Manifest "$dist/manifest.json" @('test.css') ($common + 'test.js')
 Write-Manifest "$dist/manifest-demo.json" @('demo.css') ($common + 'demo.js')
-Write-Manifest "$dist/selftest/manifest.json" @() @('version.js', 'pkg/tizen_selftest.js', 'selftest.js')
+Write-Manifest "$dist/selftest/manifest.json" @() @('version.js', 'pkg/webtv_selftest.js', 'selftest.js')
 
-$wasm = Get-Item "$dist/pkg/rustplayer_tizen_bg.wasm"
+$wasm = Get-Item "$dist/pkg/rustplayer_webtv_bg.wasm"
 Write-Host ("built {0} ({1:N2} MiB player wasm), version {2}" -f $dist, ($wasm.Length / 1MB), $version)

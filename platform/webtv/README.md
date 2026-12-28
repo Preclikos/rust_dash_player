@@ -1,4 +1,8 @@
-# platform/tizen — the player on Samsung Tizen TVs
+# platform/webtv — the player on web-based TVs (Samsung Tizen, LG webOS)
+
+One build for every TV whose apps are web pages; the host app picks the
+platform. (Android TV uses `platform/android`.) The limits below come from
+the oldest supported engine, Samsung's.
 
 Samsung TVs from 2017-2019 run Chromium 56-63 on 32-bit ARM: no WebCodecs,
 no WebGPU, no AudioWorklet. The engine plays there through **Media Source
@@ -9,22 +13,22 @@ v2), ABR, buffering and subtitles, and appends the original fMP4 to a
 
 | directory | what |
 |---|---|
-| `player/` | `bridge-tizen` (wasm-bindgen shell, `TizenPlayer`), the JS API (`js/rustplayer-tizen.js`, global `RustPlayerTizen`), a minimal demo, build scripts and the wasm/JS checkers |
+| `player/` | `bridge-webtv` (wasm-bindgen shell, `WebTvPlayer`), the JS API (`js/rustplayer-webtv.js`, global `RustPlayerWebTv`), a minimal demo, build scripts and the wasm/JS checkers |
 | `player-test/` | the test app: stream picker, transport, track/style menu, HUD, automated scenario run with a JSON report |
-| `ass/` | the ASS renderer as a second module (`rustplayer_tizen_ass`), loaded into a Worker on the first ASS track — the main module is built with the player's `ass-render` feature off, halving its code (and its compile time on a TV) |
+| `ass/` | the ASS renderer as a second module (`rustplayer_webtv_ass`), loaded into a Worker on the first ASS track — the main module is built with the player's `ass-render` feature off, halving its code (and its compile time on a TV) |
 | `selftest/` | toolchain self-test for a TV's engine (integer/float/formatting/memory checks against native results) |
-| `player-dist/` | build output (git-ignored) — the directory the Tizen shell loads as `RP_BASE` |
+| `player-dist/` | build output (git-ignored) — the directory the TV shell loads as `RP_BASE` |
 
 ## Building
 
 ```
-platform/tizen/player/build.sh  [--dev] [--opt z|s|3] [--ass-dir DIR]   # Linux / CI
-platform/tizen/player/build.ps1 [-Profile dev] [-OptLevel z|s|3] [-AssDir DIR]   # Windows
+platform/webtv/player/build.sh  [--dev] [--opt z|s|3] [--ass-dir DIR]   # Linux / CI
+platform/webtv/player/build.ps1 [-Profile dev] [-OptLevel z|s|3] [-AssDir DIR]   # Windows
 ```
 
 Both produce the same `player-dist/`. Requirements: rustup, node ≥ 18, and
 on Linux curl, tar, sha256sum. Pinned and fetched by `build.sh` into
-`$RP_TOOL_CACHE` (default `~/.cache/rustplayer-tizen-tools`), verified by
+`$RP_TOOL_CACHE` (default `~/.cache/rustplayer-webtv-tools`), verified by
 SHA-256:
 
 | tool | pin | why |
@@ -73,5 +77,5 @@ needed; it is not part of this platform.
   small (ASS lives in the second module).
 - The host gates code requests by a token the page's fetch/XHR hook
   appends: the ASS worker's script and wasm are fetched on the page and the
-  Worker runs from a Blob URL (`RustPlayerTizen.startAssWorker`), never
+  Worker runs from a Blob URL (`RustPlayerWebTv.startAssWorker`), never
   `new Worker(url)` / `importScripts`.

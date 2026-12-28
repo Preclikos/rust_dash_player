@@ -25,7 +25,7 @@ class Ink(val count: Int, val bbox: IntArray?, val rgb: IntArray?, val code: Int
 }
 
 /**
- * What a scenario body sees: metric/check/skip like the Tizen suite plus
+ * What a scenario body sees: metric/check/skip like the web TV suite plus
  * blocking helpers over [PlayerRig]. Bodies run on the runner thread.
  */
 class Ctx(val rig: PlayerRig, val host: SuiteHost, val cfg: SuiteConfig, val result: Result, val since: Int) {

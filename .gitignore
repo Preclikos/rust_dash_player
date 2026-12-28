@@ -34,8 +34,8 @@ platform/web/pkg/
 # firebase crashlytics:symbols:upload tool cache (dump_syms)
 .crashlytics/
 
-# Tizen MSE player build output (platform/tizen/player/build.ps1)
-platform/tizen/player-dist/
+# Web TV (Tizen, webOS) player build output (platform/webtv/player/build.ps1)
+platform/webtv/player-dist/
 
 # On-device test suite config (secrets); the committed template is test-config.example.json
 examples/android/test-config.json

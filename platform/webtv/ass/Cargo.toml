@@ -1,13 +1,13 @@
 [package]
-name = "tizen-ass"
+name = "webtv-ass"
 version = "0.1.0"
 edition = "2021"
 
 [lib]
-# rustplayer_tizen_ass.js + rustplayer_tizen_ass_bg.wasm (no-modules, global
-# `rp_ass`): the ASS renderer for the Tizen player, loaded into a Worker on
+# rustplayer_webtv_ass.js + rustplayer_webtv_ass_bg.wasm (no-modules, global
+# `rp_ass`): the ASS renderer for the web TV player, loaded into a Worker on
 # the first ASS track so the main module compiles without it.
-name = "rustplayer_tizen_ass"
+name = "rustplayer_webtv_ass"
 crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 

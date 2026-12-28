@@ -15,8 +15,8 @@ on:
       - "player/**"
       - "bridge/**"
       - "platform/web/**"
-      - "platform/tizen/ass/**"
-      - "platform/tizen/player/**"
+      - "platform/webtv/ass/**"
+      - "platform/webtv/player/**"
       - ".cargo/config.toml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -53,7 +53,7 @@ jobs:
       - name: Check the browser shell (release)
         run: cargo check -p bridge-web --target wasm32-unknown-unknown --release
 
-      # The TV build itself needs a nightly toolchain (platform/tizen/player/build.sh);
+      # The TV build itself needs a nightly toolchain (platform/webtv/player/build.sh);
       # this only proves that the shells still compile.
-      - name: Check the Tizen / webOS shells
-        run: cargo check -p bridge-tizen -p tizen-ass --target wasm32-unknown-unknown
+      - name: Check the web TV shells (Tizen, webOS)
+        run: cargo check -p bridge-webtv -p webtv-ass --target wasm32-unknown-unknown

@@ -1,5 +1,5 @@
-//! Tizen (and any browser without WebCodecs) shell: the engine's MSE output
-//! ([`player::mse`]) exported through wasm-bindgen as `TizenPlayer`.
+//! Web TV shell (Tizen, webOS, any browser without WebCodecs): the engine's MSE output
+//! ([`player::mse`]) exported through wasm-bindgen as `WebTvPlayer`.
 //!
 //! The page owns a `<video>` and, for subtitles, a `<canvas>` stacked on it.
 //! Events reach the host as the same unified JSON every other platform emits
@@ -36,7 +36,7 @@ fn init() {
     console_error_panic_hook::set_once();
     let _ = console_log::init_with_level(log::Level::Trace);
     log::set_max_level(log::LevelFilter::Info);
-    log::info!("[tizen] rustplayer (MSE) module loaded");
+    log::info!("[webtv] rustplayer (MSE) module loaded");
 }
 
 // --- JS helpers --------------------------------------------------------------
@@ -242,17 +242,17 @@ fn read_color(v: &JsValue) -> Option<[u8; 4]> {
 
 /// One player on one `<video>` (+ optional subtitle `<canvas>`).
 #[wasm_bindgen]
-pub struct TizenPlayer {
+pub struct WebTvPlayer {
     player: MsePlayer,
     host: JsValue,
 }
 
 #[wasm_bindgen]
-impl TizenPlayer {
+impl WebTvPlayer {
     /// `host`: `{ onEvent(json), intercept?(url, kind), resolveKey?(kidHex),
     /// onStage?(name, perfNowMs) }` — `onStage` gets the start-up milestones.
     #[wasm_bindgen(constructor)]
-    pub fn new(video: web_sys::HtmlVideoElement, canvas: JsValue, host: JsValue) -> TizenPlayer {
+    pub fn new(video: web_sys::HtmlVideoElement, canvas: JsValue, host: JsValue) -> WebTvPlayer {
         let canvas = canvas.dyn_into::<web_sys::HtmlCanvasElement>().ok();
         let interceptor: Arc<dyn RequestInterceptor> = Arc::new(JsInterceptor(host.clone()));
         let h = host.clone();
@@ -272,7 +272,7 @@ impl TizenPlayer {
             };
             if let Some(f) = get_fn(&h, "onEvent") {
                 if let Err(e) = f.call1(&h, &JsValue::from_str(&json)) {
-                    log::warn!("[tizen] onEvent threw: {}", js_string(&e));
+                    log::warn!("[webtv] onEvent threw: {}", js_string(&e));
                 }
             }
         });
@@ -282,8 +282,8 @@ impl TizenPlayer {
         let player = MsePlayer::new(video, canvas, Some(interceptor), events);
         player.set_license_resolver(Arc::new(JsKeyResolver(host.clone())));
         // ASS renders in the second module, started on the first ASS track.
-        player.set_ass_offload(Arc::new(ass_offload::TizenAssOffload::new()));
-        TizenPlayer { player, host }
+        player.set_ass_offload(Arc::new(ass_offload::WebTvAssOffload::new()));
+        WebTvPlayer { player, host }
     }
 
     /// Load and play `manifest_url`. `options`: `{ startPositionMs?, startFraction?,
@@ -302,7 +302,7 @@ impl TizenPlayer {
             self.set_wrapped_licence(url, secret, get_str(&wl, "secretId"))?;
         }
         let opts = read_options(&options);
-        log::info!("[tizen] start {manifest_url}");
+        log::info!("[webtv] start {manifest_url}");
         self.player.start(manifest_url, opts);
         Ok(())
     }

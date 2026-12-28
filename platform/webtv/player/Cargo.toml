@@ -1,12 +1,12 @@
 [package]
-name = "bridge-tizen"
+name = "bridge-webtv"
 version = "0.1.0"
 edition = "2021"
 
 [lib]
-# rustplayer_tizen.js + rustplayer_tizen_bg.wasm (wasm-bindgen --target no-modules),
-# wrapped by js/rustplayer-tizen.js into the global `RustPlayerTizen`.
-name = "rustplayer_tizen"
+# rustplayer_webtv.js + rustplayer_webtv_bg.wasm (wasm-bindgen --target no-modules),
+# wrapped by js/rustplayer-webtv.js into the global `RustPlayerWebTv`.
+name = "rustplayer_webtv"
 crate-type = ["cdylib", "rlib"]
 path = "src/lib.rs"
 

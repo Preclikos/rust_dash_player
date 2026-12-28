@@ -1,6 +1,6 @@
-// RustPlayerTizen test app: stream picker, transport, track/style menu,
+// RustPlayerWebTv test app: stream picker, transport, track/style menu,
 // debug HUD and an automated scenario run that POSTs a JSON report
-// (schema in README.md). Loaded by the Tizen shell (manifest.json) or by
+// (schema in README.md). Loaded by the TV shell (manifest.json) or by
 // test.html on a desktop. ES2017 at most (Chromium 56-63): async/await yes,
 // ?. / ?? / object spread no.
 (function (g) {
@@ -115,7 +115,7 @@
 
   function startPlayer(stream, extraOpts, hostExtra) {
     release();
-    var ts = RustPlayerTizen.testStream();
+    var ts = RustPlayerWebTv.testStream();
     var opts = assign(assign({}, stream.opts || {}), extraOpts || {});
     if (stream.licence) {
       opts.wrappedLicence = stream.licence;
@@ -123,8 +123,8 @@
       opts.clearKeys = ts.clearKeys;
     }
     var c0 = performance.now();
-    var host = assign({ onEvent: onEvent, onStage: function (name, ms) { var m = RustPlayerTizen.memoryStats(); log('stage ' + name + ' +' + Math.round(ms - c0) + ' ms (memory ' + Math.round(m.bytes / 1048576) + ' MiB, ' + m.grows + ' grows)'); } }, hostExtra || {});
-    player = RustPlayerTizen.create(video, canvas, host);
+    var host = assign({ onEvent: onEvent, onStage: function (name, ms) { var m = RustPlayerWebTv.memoryStats(); log('stage ' + name + ' +' + Math.round(ms - c0) + ' ms (memory ' + Math.round(m.bytes / 1048576) + ' MiB, ' + m.grows + ' grows)'); } }, hostExtra || {});
+    player = RustPlayerWebTv.create(video, canvas, host);
     g.RP_PLAYER = player;
     curStream = stream;
     player.start(stream.url || ts.url, opts);
@@ -317,7 +317,7 @@
       ctx.check(playing, 'no "playing" within 20 s');
       var h = fv ? +(String(fv.label).match(/(\d+)p/) || [0, fv.label.indexOf('4K') >= 0 ? 2160 : 0])[1] : null;
       ctx.metric('startLabel', fv ? fv.label : null);
-      ctx.metric('memoryStats', RustPlayerTizen.memoryStats());
+      ctx.metric('memoryStats', RustPlayerWebTv.memoryStats());
       ctx.check(h !== null && h <= 720, 'start rung ' + (fv ? fv.label : '?') + ' > 720p');
       await sleep(14000);
       ctx.metric('heightAfter14s', dbg().videoH);
@@ -694,7 +694,7 @@
         var playing = null;
         if (mode === 'create') {
           release();
-          player = RustPlayerTizen.create(video, canvas, { onEvent: onEvent });
+          player = RustPlayerWebTv.create(video, canvas, { onEvent: onEvent });
         } else {
           startPlayer(stream('auto'));
           playing = await waitFor(isType(mode === 'manifest' ? 'tracks_ready' : 'playing'), 20000);
@@ -705,7 +705,7 @@
         if (mode === 'play') { await sleep(3000); }
         release();
         await sleep(1500);
-        var m = RustPlayerTizen.memoryStats();
+        var m = RustPlayerWebTv.memoryStats();
         rows.push({ cycle: i + 1, playing: !!playing, memMiB: +(m.bytes / 1048576).toFixed(1), liveMiB: +(m.live / 1048576).toFixed(2), peakMiB: +(m.peak / 1048576).toFixed(1), grows: m.grows, census: m.census });
         log('lifecycle ' + JSON.stringify(rows[rows.length - 1]));
       }
@@ -989,12 +989,12 @@
 
   // ---------------------------------------------------------------- boot --
   Promise.all([
-    RustPlayerTizen.load(BASE),
+    RustPlayerWebTv.load(BASE),
     getJson(BASE + 'test-config.json').then(function (c) { testConfig = c || {}; }),
     getJson(BASE + 'assets/index.json').then(function (a) { assets = a || []; }),
     fetch(BASE + 'audio-asset/manifest.mpd', { cache: 'no-store' }).then(function (r) { audioAsset = r.ok; }, function () {})
   ]).then(function () {
-    if (q.log) { RustPlayerTizen.setLogLevel(q.log); }
+    if (q.log) { RustPlayerWebTv.setLogLevel(q.log); }
     showMenu();
     if (q.run) { runScenarios(q.run === 'all' ? null : q.run.split(',')); }
   }, function (e) {
