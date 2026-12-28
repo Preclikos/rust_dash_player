@@ -19,6 +19,18 @@ pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
   (10 s) used to fail the whole start.
 - **A manifest without picture size plays.** The size comes from the stream
   (SPS) instead of 0x0.
+- **A failure during a quality switch is retried.** A pipeline that failed
+  while the next quality was being fetched ended playback at once; it now gets
+  the same three retries as at any other moment.
+- **An outage at a start or seek is waited out.** The init segments gave up
+  after a few seconds although media segments wait for `network_outage_secs`.
+- **Broken audio is restarted and reported.** A failed audio pipeline was only
+  logged and the title went on silent. It is now rebuilt in place (up to three
+  times around one spot) and reported through `GlitchRecovered`. Audio that
+  never worked, such as an unsupported codec, still leaves the picture playing,
+  but is reported as well.
+- **The picture no longer waits for audio that has ended**, and the audio
+  watchdog cannot restart a player that was just stopped.
 - **wgpu fork 30.0.2** (was 30.0.1; our patches are unchanged). Fixes a
   use-after-free when a device is lost and a texture leak on a failed surface
   acquire. On macOS and iOS SDR surfaces are now tagged sRGB: colours on
@@ -39,6 +51,8 @@ pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
   waits for audio, a codec with few output buffers takes no input. After 3 s
   that was treated as a fault and the decoder was restarted, three times in a
   row, then playback failed.
+- **Setting the same video window again does nothing.** Some codecs refuse a
+  switch to the surface they already have, which cost a pipeline rebuild.
 
 ## 0.3.21
 

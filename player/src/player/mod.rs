@@ -575,8 +575,6 @@ pub struct Player<V: VideoSink = DefaultVideoSink, A: AudioSink = AudioRenderer>
     audio_representation: Arc<StdMutex<Option<AudioRepresentation>>>,
 
     start_time: Arc<Instant>,
-    video_ready: Arc<Notify>,
-    audio_ready: Arc<Notify>,
     stop: Arc<Notify>,
     stop_flag: Arc<AtomicBool>,
 
@@ -752,8 +750,6 @@ impl<V: VideoSink, A: AudioSink> Clone for Player<V, A> {
             audio_adaptation: Arc::clone(&self.audio_adaptation),
             audio_representation: Arc::clone(&self.audio_representation),
             start_time: Arc::clone(&self.start_time),
-            video_ready: Arc::clone(&self.video_ready),
-            audio_ready: Arc::clone(&self.audio_ready),
             stop: Arc::clone(&self.stop),
             stop_flag: Arc::clone(&self.stop_flag),
             seek_target: Arc::clone(&self.seek_target),
@@ -948,8 +944,6 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         }
         let start_time = Arc::new(Instant::now());
 
-        let video_ready = Arc::new(Notify::new());
-        let audio_ready = Arc::new(Notify::new());
         let stop = Arc::new(Notify::new());
 
         let stats = Arc::new(StatsState::default());
@@ -976,8 +970,6 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             audio_adaptation: Arc::new(StdMutex::new(None)),
             audio_representation: Arc::new(StdMutex::new(None)),
 
-            video_ready,
-            audio_ready,
 
             stop,
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -2643,8 +2635,6 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             return Err(msg.into());
         }
 
-        let video_ready = self.video_ready.clone();
-        let audio_ready = self.audio_ready.clone();
         let stop = self.stop.clone();
         let stop_flag = self.stop_flag.clone();
         let video_sink = self.video_renderer.clone();
@@ -2843,6 +2833,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             // leaves seek_target None after the pipeline ends → we exit.
             let mut first_generation = true;
             let mut resume_budget = ResumeBudget::new();
+            let audio_resume_budget = Arc::new(StdMutex::new(ResumeBudget::new()));
             loop {
                 let (seek_offset, epoch) = {
                     let mut target = seek_target.write().await;
@@ -3038,6 +3029,21 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                 // show a superseded generation that keeps running.
                 static PIPELINE_GEN: AtomicU64 = AtomicU64::new(0);
                 let gen = PIPELINE_GEN.fetch_add(1, Ordering::Relaxed);
+                // "The first frame is out", per generation: `Notify` keeps a
+                // signal nobody waited for, so a shared one let the previous
+                // generation's open the next start gate early.
+                let video_ready = Arc::new(Notify::new());
+                let audio_ready = Arc::new(Notify::new());
+                let resume = Resume {
+                    epoch,
+                    stop_epoch: Arc::clone(&stop_epoch),
+                    seek_target: seek_target.clone(),
+                    stop: stop.clone(),
+                    stop_flag: stop_flag.clone(),
+                    sink: audio_sink.clone(),
+                    stats: Arc::clone(&stats),
+                    rebuild_reason: Arc::clone(&rebuild_reason),
+                };
                 let video = crate::rt::spawn(video_supervisor(
                     gen,
                     video_representation,
@@ -3154,6 +3160,15 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                     ));
                 }
 
+                let audio = crate::rt::spawn(watch_audio_pipeline(
+                    audio,
+                    resume.clone(),
+                    Arc::clone(&audio_resume_budget),
+                    seek_offset.as_millis() as u64,
+                    position_ms.clone(),
+                    Arc::clone(&events),
+                ));
+
                 // New pipeline: not "live" until it produces its first frame.
                 // Gates the ABR tick off this fragile startup window, and the
                 // (re)start counts as a choice for the switch interval.
@@ -3164,14 +3179,10 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                 // not outlive the generation it is watching.
                 let audio_watchdog = crate::rt::spawn(audio_output_watchdog(
                     gen,
-                    audio_sink.clone(),
-                    Arc::clone(&stats),
+                    resume.clone(),
                     Arc::clone(&events),
                     paused.clone(),
-                    stop.clone(),
-                    stop_flag.clone(),
                     position_ms.clone(),
-                    seek_target.clone(),
                 ));
                 let premature = av_sync_handler(
                     gen,
@@ -3205,16 +3216,11 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                     match resume_budget.take(end.position_ms) {
                         Some(attempt) => {
                             let target = Duration::from_millis(end.position_ms);
-                            if request_resume(target, epoch, &stop_epoch, &seek_target, &stop_flag).await {
+                            if resume.at(target).await {
                                 stats.pipeline_retries.fetch_add(1, Ordering::Relaxed);
-                                *stats.clock_sample.lock().unwrap() = None;
-                                *rebuild_reason.lock().unwrap() = BufferingReason::Stall;
                                 let _ = events.send(PlayerEvent::GlitchRecovered {
                                     detail: end.detail(&format!("resuming, {attempt}/{}", ResumeBudget::MAX)),
                                 });
-                                audio_sink.flush();
-                                audio_sink.set_paused(true);
-                                stop.notify_waiters();
                             }
                         }
                         None => {
@@ -3228,7 +3234,9 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
 
                 let (play_res, audio_res) = join!(video, audio);
                 log_task_result("video_supervisor", play_res);
-                log_task_result("audio_play", audio_res);
+                if let Err(e) = audio_res {
+                    log::error!("audio watch: join error: {e}");
+                }
                 log::info!("[player] pipeline gen {} tasks joined", gen);
 
                 // Drop the watch sender so a stale apply_video_representation
@@ -3583,11 +3591,13 @@ mod audio_watchdog;
 mod clock;
 mod decode;
 mod pipeline;
+mod resume;
 mod supervisor;
-pub(crate) use audio_watchdog::audio_output_watchdog;
+use audio_watchdog::audio_output_watchdog;
 pub(crate) use clock::{clock_monotonic_ns, MediaClock};
 use decode::*;
 use pipeline::*;
+use resume::{watch_audio_pipeline, Resume, ResumeBudget};
 use supervisor::{video_supervisor, VideoDecoderFactory};
 pub(crate) mod net_io;
 use net_io::*;

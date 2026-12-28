@@ -133,12 +133,10 @@ pub(super) async fn video_prefetch(
 ) -> Result<VideoPrefetch, Box<dyn Error + Send + Sync>> {
     let (download_tx, download_rx) = mpsc::channel::<DataSegment>(segments_in_flight);
 
-    let init_dl = repr
-        .segment_init
-        .download(&http, RequestKind::InitSegment)
-        .await
-        .map_err(|e| crate::net::with_context("init download", e.as_ref()))?;
-    let init_data = init_dl.data;
+    // A prime target means an ABR switch: another pipeline is playing.
+    let ride_out = prime_target == usize::MAX;
+    let init_data =
+        download_init(&repr.segment_init, "init download", &http, &stats, &stop, &stop_flag, ride_out).await?;
 
     let hvcc_nalus = parse_hvcc_nalus(&init_data)
         .ok_or_else(|| -> Box<dyn Error + Send + Sync> { "no hvcC in init segment".into() })?;
@@ -669,12 +667,16 @@ pub(super) async fn audio_play(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let (download_tx, download_rx) = mpsc::channel::<DataSegment>(segments_in_flight);
 
-    let init_dl = audio_representation
-        .segment_init
-        .download(&http, RequestKind::InitSegment)
-        .await
-        .map_err(|e| crate::net::with_context("audio init download", e.as_ref()))?;
-    let init_data = init_dl.data;
+    let init_data = download_init(
+        &audio_representation.segment_init,
+        "audio init download",
+        &http,
+        &stats,
+        &stop,
+        &stop_flag,
+        true,
+    )
+    .await?;
 
     let track_crypto = setup_track_crypto(&init_data, decryptor, "audio").await?;
 
@@ -799,12 +801,16 @@ pub(super) async fn audio_passthrough_play(
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let (download_tx, download_rx) = mpsc::channel::<DataSegment>(segments_in_flight);
 
-    let init_dl = audio_representation
-        .segment_init
-        .download(&http, RequestKind::InitSegment)
-        .await
-        .map_err(|e| crate::net::with_context("audio init download", e.as_ref()))?;
-    let init_data = init_dl.data;
+    let init_data = download_init(
+        &audio_representation.segment_init,
+        "audio init download",
+        &http,
+        &stats,
+        &stop,
+        &stop_flag,
+        true,
+    )
+    .await?;
     let track_crypto = setup_track_crypto(&init_data, decryptor, "audio").await?;
 
     let segments = audio_representation.segments.clone();

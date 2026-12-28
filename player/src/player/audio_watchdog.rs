@@ -8,12 +8,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{Notify, RwLock};
-
 use crate::events::{BufferingReason, PlayerErrorKind, PlayerEvent};
 use crate::renderers::AudioSink;
 
-use super::{interrupt_generation, report_starvation, StallSide, StarvationTransition, StatsState};
+use super::{report_starvation, resume::Resume, StallSide, StarvationTransition};
 
 /// The audio output's CONSUMED position may stand still this long, while
 /// playback is running and nothing else has declared a stall, before the
@@ -72,17 +70,14 @@ const AUDIO_OUTPUT_HEALTHY_MS: u64 = 15_000;
 /// after the first observed advance. A position that has never moved means
 /// the pipeline is still starting, which is [`AUDIO_CLOCK_START_GRACE_MS`]'s
 /// business, not a device to rebuild.
-pub(crate) async fn audio_output_watchdog<A: AudioSink>(
+pub(super) async fn audio_output_watchdog<A: AudioSink>(
     gen: u64,
-    audio_sink: Arc<A>,
-    stats: Arc<StatsState>,
+    resume: Resume<A>,
     events: Arc<crate::debug::EventBus>,
     paused: Arc<AtomicBool>,
-    stop: Arc<Notify>,
-    stop_flag: Arc<AtomicBool>,
     position_ms: Arc<AtomicU64>,
-    seek_target: Arc<RwLock<Option<Duration>>>,
 ) {
+    let Resume { sink: audio_sink, stats, stop, stop_flag, .. } = resume.clone();
     // (last position seen, wall instant it FIRST read that value).
     // tokio's clock, not std's: it is the one  can drive,
     // which is what makes the liveness thresholds testable without sleeping.
@@ -222,12 +217,7 @@ pub(crate) async fn audio_output_watchdog<A: AudioSink>(
                 // Rebuild at the current position. Same handshake as `seek()`:
                 // the play loop sees a seek_target and respawns the pipeline,
                 // which builds a brand-new output device.
-                let target = Duration::from_millis(position_ms.load(Ordering::Relaxed));
-                {
-                    let mut slot = seek_target.write().await;
-                    *slot = Some(target);
-                    interrupt_generation(&stop_flag, &stop, &*audio_sink);
-                }
+                resume.at(Duration::from_millis(position_ms.load(Ordering::Relaxed))).await;
                 // This generation is over; the next one gets a fresh watchdog.
                 return;
             }
@@ -238,8 +228,10 @@ pub(crate) async fn audio_output_watchdog<A: AudioSink>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::player::StatsState;
     use crate::test_support::TestSink;
-    use tokio::sync::broadcast;
+    use std::sync::Mutex;
+    use tokio::sync::{broadcast, Notify, RwLock};
 
     // ---- audio-output watchdog ----------------------------------------------
     //
@@ -257,6 +249,7 @@ mod tests {
         stop_flag: Arc<AtomicBool>,
         position_ms: Arc<AtomicU64>,
         seek_target: Arc<RwLock<Option<Duration>>>,
+        stop_epoch: Arc<AtomicU64>,
     }
 
     fn rig() -> WatchdogRig {
@@ -273,20 +266,26 @@ mod tests {
             stop_flag: Arc::new(AtomicBool::new(false)),
             position_ms: Arc::new(AtomicU64::new(42_000)),
             seek_target: Arc::new(RwLock::new(None)),
+            stop_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
     fn spawn_watchdog(r: &WatchdogRig) -> crate::rt::JoinHandle<()> {
         crate::rt::spawn(audio_output_watchdog(
             7,
-            r.sink.clone(),
-            r.stats.clone(),
+            Resume {
+                epoch: 0,
+                stop_epoch: r.stop_epoch.clone(),
+                seek_target: r.seek_target.clone(),
+                stop: r.stop.clone(),
+                stop_flag: r.stop_flag.clone(),
+                sink: r.sink.clone(),
+                stats: r.stats.clone(),
+                rebuild_reason: Arc::new(Mutex::new(BufferingReason::Seek)),
+            },
             r.events.clone(),
             r.paused.clone(),
-            r.stop.clone(),
-            r.stop_flag.clone(),
             r.position_ms.clone(),
-            r.seek_target.clone(),
         ))
     }
 
@@ -369,6 +368,17 @@ mod tests {
             )),
             "a movie that cannot have sound is a failure, not a silent success; got {events:?}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_that_came_first_is_not_undone() {
+        let r = rig();
+        let wd = spawn_watchdog(&r);
+        play_a_while(&r).await;
+        // stop() has begun; its teardown has not reached this generation yet.
+        r.stop_epoch.store(1, Ordering::SeqCst);
+        crate::rt::timeout(Duration::from_secs(5), wd).await.unwrap().unwrap();
+        assert!(r.seek_target.read().await.is_none(), "restarted a stopped player");
     }
 
     #[tokio::test(start_paused = true)]

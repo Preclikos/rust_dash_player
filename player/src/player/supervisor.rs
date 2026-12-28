@@ -23,6 +23,19 @@ fn signal_stop(flag: &AtomicBool, stop: &Notify) {
     stop.notify_waiters();
 }
 
+/// Why a pipeline task ended, if it failed; `None` for a natural end. A panic
+/// is a failure too. The error keeps its type, which carries the request's
+/// error kind to the retry path.
+fn pipeline_failure(
+    res: Result<Result<(), Box<dyn Error + Send + Sync>>, crate::rt::JoinError>,
+) -> Option<Box<dyn Error + Send + Sync>> {
+    match res {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e),
+        Err(e) => Some(format!("pipeline task panicked: {e}").into()),
+    }
+}
+
 /// Direct mode: hold off configuring a codec while the host has no video
 /// window (Home, another app on top: the host cleared it in
 /// `surfaceDestroyed`). An ABR swap or retry that landed there configured
@@ -419,18 +432,16 @@ pub(super) async fn video_supervisor(
                     return Ok(());
                 }
                 res = &mut cur_handle => {
-                    let (detail, request_kind) = match res {
-                        Ok(Ok(())) => {
-                            // Natural EOF — propagate so the keepalive
-                            // frame_sender drops, the channel closes, and
-                            // av_sync fires EndOfStream.
-                            log::info!("[video] supervisor: pipeline exited naturally; closing");
-                            stats.debug.log("end", format!("video supervisor: pipeline {} exited naturally", current_repr.id));
-                            return Ok(());
-                        }
-                        Ok(Err(e)) => (e.to_string(), crate::net::request_error_kind(e.as_ref())),
-                        Err(e) => (format!("pipeline task panicked: {}", e), None),
+                    let Some(error) = pipeline_failure(res) else {
+                        // Natural EOF — propagate so the keepalive
+                        // frame_sender drops, the channel closes, and
+                        // av_sync fires EndOfStream.
+                        log::info!("[video] supervisor: pipeline exited naturally; closing");
+                        stats.debug.log("end", format!("video supervisor: pipeline {} exited naturally", current_repr.id));
+                        return Ok(());
                     };
+                    let detail = error.to_string();
+                    let request_kind = crate::net::request_error_kind(error.as_ref());
                     if stop_flag.load(Ordering::Relaxed) {
                         // Teardown raced the failure — not an error.
                         return Ok(());
@@ -717,41 +728,23 @@ pub(super) async fn video_supervisor(
             }
             res = &mut cur_handle => {
                 // OLD ended before NEW even started; nothing to swap into.
-                let (detail, request_kind) = match res {
-                    // Natural EOF during the prefetch: close as usual.
-                    Ok(Ok(())) => {
-                        stats.debug.log(
-                            "end",
-                            format!("video supervisor: pipeline {} exited during the ABR prefetch", current_repr.id),
-                        );
-                        return Ok(());
-                    }
-                    Ok(Err(e)) => (e.to_string(), crate::net::request_error_kind(e.as_ref())),
-                    Err(e) => (format!("pipeline task panicked: {}", e), None),
-                };
                 signal_stop(&new_flag, &new_stop);
-                if stop_flag.load(Ordering::Relaxed) {
+                let Some(e) = pipeline_failure(res) else {
+                    // Natural EOF during the prefetch: close as usual.
+                    stats.debug.log(
+                        "end",
+                        format!("video supervisor: pipeline {} exited during the ABR prefetch", current_repr.id),
+                    );
                     return Ok(());
-                }
-                // Returning Ok here would close the channel and av_sync
-                // would report EndOfStream: the film "ends" mid-way with no
-                // error. Surface it like exhausted retries instead: park the
-                // position and report the error, so the host can resume
-                // where playback stopped.
-                let pos_now = position_ms.load(Ordering::Relaxed);
-                log::error!(
-                    "[video] supervisor: pipeline failed during an ABR prefetch at {}ms: {}",
-                    pos_now, detail
-                );
-                stats.debug.log("pipeline", format!("failed during an ABR prefetch: {detail}"));
-                *pending_resume.lock().unwrap() = Some(Duration::from_millis(pos_now));
-                failures.push(pos_now, false, &detail);
-                let _ = events.send(PlayerEvent::Error {
-                    kind: net_io::pipeline_error_kind(&detail, request_kind),
-                    detail: failures.summarize(&format!("during an ABR switch: {detail}"), &stats),
-                });
-                signal_stop(&stop_flag, &stop);
-                return Err("video pipeline failed during an ABR prefetch".into());
+                };
+                // OLD failed: the switch is off, and the failure takes the
+                // ordinary retry path at the top of the loop. It used to end
+                // playback at once, although the same failure a second
+                // earlier or later is retried.
+                stats.debug.log("pipeline", format!("failed during an ABR prefetch: {e}"));
+                *failed_switch.lock().unwrap() = Some((new_repr, current_repr.clone()));
+                cur_handle = crate::rt::spawn(async move { Err(e) });
+                continue;
             }
         };
 
@@ -770,7 +763,7 @@ pub(super) async fn video_supervisor(
         let primed = Arc::clone(&new_pf.primed);
         let mut old_done = false;
         // Why OLD ended early, if it failed (see the check after step 2.5).
-        let mut old_error: Option<String> = None;
+        let mut old_error: Option<Box<dyn Error + Send + Sync>> = None;
         tokio::select! {
             _ = primed.notified() => {
                 log::info!("[abr] NEW primed {}ms after switch", swap_t0.elapsed().as_millis());
@@ -795,9 +788,9 @@ pub(super) async fn video_supervisor(
             }
             res = &mut cur_handle => {
                 // OLD reached EOF while NEW was priming — bring NEW up anyway.
-                if let Ok(Err(e)) = res {
+                old_error = pipeline_failure(res);
+                if let Some(e) = &old_error {
                     log::error!("[video] supervisor: pipeline failed during prime: {}", e);
-                    old_error = Some(e.to_string());
                 }
                 old_done = true;
             }
@@ -844,9 +837,9 @@ pub(super) async fn video_supervisor(
                         return Ok(());
                     }
                     res = &mut cur_handle => {
-                        if let Ok(Err(e)) = res {
+                        old_error = pipeline_failure(res);
+                        if let Some(e) = &old_error {
                             log::error!("[video] supervisor: pipeline failed while playing out its buffer: {}", e);
-                            old_error = Some(e.to_string());
                         }
                         old_done = true;
                     }
@@ -1017,9 +1010,9 @@ pub(super) async fn video_supervisor(
                     return Ok(());
                 }
                 res = &mut cur_handle, if !old_done => {
-                    if let Ok(Err(e)) = res {
+                    old_error = pipeline_failure(res);
+                    if let Some(e) = &old_error {
                         log::error!("[video] supervisor: pipeline failed during boundary wait: {}", e);
-                        old_error = Some(e.to_string());
                     }
                     old_done = true;
                 }
@@ -1056,7 +1049,7 @@ pub(super) async fn video_supervisor(
                     info: video_track_info(&new_repr),
                 });
                 current_repr = new_repr;
-                cur_handle = crate::rt::spawn(async move { Err(e.into()) });
+                cur_handle = crate::rt::spawn(async move { Err(e) });
                 continue;
             }
         }

@@ -397,6 +397,10 @@ pub(super) async fn video_sync_loop<V: VideoSink, A: AudioSink>(
             // until it recovers. Recv on input_rx with no timeout so
             // we observe stop / forward channel closure normally.
             if stats.audio_starving.load(Ordering::Relaxed) {
+                if stop_flag.load(Ordering::Relaxed) {
+                    log_sync_end(&stats, "video sync loop: stop flag (audio park)", &stop_flag);
+                    return;
+                }
                 let park_started = Instant::now();
                 tokio::select! {
                     _ = crate::rt::sleep(Duration::from_millis(100)) => {}
@@ -1256,6 +1260,16 @@ pub(super) async fn audio_sync_loop<A: AudioSink>(
                     let f = match maybe {
                         Some(f) => f,
                         None => {
+                            // No more audio will come, so it cannot be what
+                            // the picture waits for: a starving mark left
+                            // behind parked the video for good.
+                            if starving && !stop_flag.load(Ordering::Relaxed) {
+                                if let StarvationTransition::ExitedBuffering =
+                                    report_starvation(&stats, StallSide::Audio, false)
+                                {
+                                    let _ = events.send(PlayerEvent::Playing);
+                                }
+                            }
                             log_sync_end(&stats, "audio sync loop: sample channel closed", &stop_flag);
                             return;
                         }
@@ -1693,105 +1707,3 @@ impl PrematureEnd {
         )
     }
 }
-
-/// How often playback may resume by itself after a [`PrematureEnd`] around the
-/// same place before it is reported as an error.
-pub(super) struct ResumeBudget {
-    spent: u32,
-    last_position_ms: u64,
-}
-
-impl ResumeBudget {
-    pub(super) const MAX: u32 = 3;
-    /// Playback that got this far from the last premature end has recovered.
-    const RESET_MS: u64 = 30_000;
-
-    pub(super) fn new() -> Self {
-        Self { spent: 0, last_position_ms: 0 }
-    }
-
-    /// The number of this attempt, or `None` when they are used up.
-    pub(super) fn take(&mut self, position_ms: u64) -> Option<u32> {
-        if position_ms.abs_diff(self.last_position_ms) > Self::RESET_MS {
-            self.spent = 0;
-        }
-        self.last_position_ms = position_ms;
-        if self.spent >= Self::MAX {
-            return None;
-        }
-        self.spent += 1;
-        Some(self.spent)
-    }
-}
-
-/// Ask the play loop to rebuild the pipeline at `target`, the way a seek does,
-/// unless the generation was stopped meanwhile (`epoch` is the stop epoch it
-/// started with). A seek that is already pending wins. Returns whether a
-/// rebuild follows.
-pub(super) async fn request_resume(
-    target: Duration,
-    epoch: u64,
-    stop_epoch: &std::sync::atomic::AtomicU64,
-    seek_target: &tokio::sync::RwLock<Option<Duration>>,
-    stop_flag: &AtomicBool,
-) -> bool {
-    let mut slot = seek_target.write().await;
-    if stop_epoch.load(Ordering::SeqCst) != epoch {
-        return false;
-    }
-    if slot.is_none() {
-        *slot = Some(target);
-    }
-    stop_flag.store(true, Ordering::Relaxed);
-    true
-}
-
-#[cfg(test)]
-mod premature_end_tests {
-    use super::*;
-    use std::sync::atomic::AtomicU64;
-    use tokio::sync::RwLock;
-
-    #[test]
-    fn a_stream_that_keeps_ending_at_one_place_is_given_up() {
-        let mut b = ResumeBudget::new();
-        assert_eq!(b.take(6_000), Some(1));
-        assert_eq!(b.take(6_500), Some(2));
-        assert_eq!(b.take(7_000), Some(3));
-        assert_eq!(b.take(7_000), None);
-    }
-
-    #[test]
-    fn playing_on_restores_the_budget() {
-        let mut b = ResumeBudget::new();
-        for _ in 0..ResumeBudget::MAX {
-            b.take(6_000);
-        }
-        assert_eq!(b.take(40_000), Some(1));
-    }
-
-    #[tokio::test]
-    async fn resumes_where_it_ended() {
-        let (epoch, target, flag) = (AtomicU64::new(4), RwLock::new(None), AtomicBool::new(false));
-        assert!(request_resume(Duration::from_secs(6), 4, &epoch, &target, &flag).await);
-        assert_eq!(*target.read().await, Some(Duration::from_secs(6)));
-        assert!(flag.load(Ordering::Relaxed));
-    }
-
-    #[tokio::test]
-    async fn a_stopped_player_stays_stopped() {
-        let (epoch, target, flag) = (AtomicU64::new(5), RwLock::new(None), AtomicBool::new(false));
-        assert!(!request_resume(Duration::from_secs(6), 4, &epoch, &target, &flag).await);
-        assert_eq!(*target.read().await, None);
-    }
-
-    #[tokio::test]
-    async fn a_pending_seek_wins() {
-        let seek = Some(Duration::from_secs(90));
-        let (epoch, target, flag) = (AtomicU64::new(4), RwLock::new(seek), AtomicBool::new(true));
-        assert!(request_resume(Duration::from_secs(6), 4, &epoch, &target, &flag).await);
-        assert_eq!(*target.read().await, seek);
-    }
-}
-
-

@@ -34,6 +34,85 @@ async fn soft_end_reaches(soft_end: &AtomicUsize, index: usize) {
     }
 }
 
+/// How long one request is retried through a network outage (a Wi-Fi drop, a
+/// train tunnel) before the pipeline gives up. `HttpClient::get` already does
+/// ~3 short retries (~2 s); this is the outer cap.
+/// `BufferConfig::network_outage_secs` (default 3 min) sets it; 30 s when the
+/// pipeline runs without the player's stats (tests).
+fn outage_tolerance(stats: Option<&StatsState>) -> Duration {
+    stats
+        .map(|s| s.network_outage_ms.load(Ordering::Relaxed))
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(30))
+}
+
+/// Repeat `attempt` through a network outage of up to `total`: the rules of
+/// [`download_task`] for a single request. A refusal (4xx) is given only
+/// [`MAX_SEGMENT_REFUSALS`] retries.
+async fn ride_out_outage<T, F, Fut>(
+    total: Duration,
+    stop: &Notify,
+    stop_flag: &AtomicBool,
+    what: &str,
+    mut attempt: F,
+) -> Result<T, Box<dyn Error + Send + Sync>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, Box<dyn Error + Send + Sync>>>,
+{
+    let started = crate::rt::Instant::now();
+    let mut backoff = Duration::from_millis(500);
+    let mut refusals: u32 = 0;
+    loop {
+        let stopped = || format!("{what}: stopped").into();
+        if stop_flag.load(Ordering::Relaxed) {
+            return Err(stopped());
+        }
+        let error = tokio::select! {
+            res = attempt() => match res {
+                Ok(v) => return Ok(v),
+                Err(e) => e,
+            },
+            _ = stop.notified() => return Err(stopped()),
+        };
+        if client_error_status(error.as_ref()).is_some() {
+            refusals += 1;
+            backoff = backoff.max(REFUSAL_BACKOFF);
+        }
+        if refusals > MAX_SEGMENT_REFUSALS || started.elapsed() + backoff > total {
+            return Err(crate::net::with_context(what, error.as_ref()));
+        }
+        log::warn!("[dl] {what} failed, retrying in {backoff:?}: {error}");
+        tokio::select! {
+            _ = crate::rt::sleep(backoff) => {}
+            _ = stop.notified() => return Err(stopped()),
+        }
+        backoff = (backoff * 2).min(Duration::from_secs(5));
+    }
+}
+
+/// Fetch a track's init segment. With `ride_out` an outage is waited out like
+/// for the media segments right behind it; without it the first failure
+/// counts (an ABR switch: the running quality simply plays on).
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn download_init(
+    segment: &Segment,
+    what: &str,
+    http: &HttpClient,
+    stats: &StatsState,
+    stop: &Notify,
+    stop_flag: &AtomicBool,
+    ride_out: bool,
+) -> Result<Vec<u8>, Box<dyn Error + Send + Sync>> {
+    let total = if ride_out { outage_tolerance(Some(stats)) } else { Duration::ZERO };
+    let init = ride_out_outage(total, stop, stop_flag, what, || {
+        segment.download(http, RequestKind::InitSegment)
+    })
+    .await?;
+    Ok(init.data)
+}
+
 pub(super) async fn download_task(
     segments: Vec<Segment>,
     start_index: usize,
@@ -57,18 +136,7 @@ pub(super) async fn download_task(
     // below). `None` = only this pipeline's own queue counts.
     held_elsewhere: Option<Arc<AtomicUsize>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // How long `download_task` keeps retrying a single failing
-    // segment before giving up and ending the pipeline. The inner
-    // `HttpClient::get` already does ~3 short retries (~2 s); this
-    // outer cap covers extended outages: a Wi-Fi drop, a train tunnel.
-    // `BufferConfig::network_outage_secs` (default 3 min) sets it; 30 s
-    // when the pipeline runs without the player's stats (tests).
-    let segment_retry_total = stats
-        .as_ref()
-        .map(|s| s.network_outage_ms.load(Ordering::Relaxed))
-        .filter(|&ms| ms > 0)
-        .map(Duration::from_millis)
-        .unwrap_or(Duration::from_secs(30));
+    let segment_retry_total = outage_tolerance(stats.as_deref());
     let refill_at = stats
         .as_ref()
         .map(|s| s.buffer_refill_at.load(Ordering::Relaxed))
@@ -956,5 +1024,63 @@ mod shared_budget_tests {
         assert!(!may_download_beside(1, 10, 5));
         // OLD played out: only NEW's own queue counts.
         assert!(may_download_beside(4, 0, 5));
+    }
+}
+
+#[cfg(test)]
+mod outage_tests {
+    use super::*;
+    use crate::net::RequestError;
+    use std::cell::Cell;
+
+    const TOTAL: Duration = Duration::from_secs(60);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_outage_is_waited_out() {
+        let calls = Cell::new(0);
+        let res = ride_out_outage(TOTAL, &Notify::new(), &AtomicBool::new(false), "init", || {
+            calls.set(calls.get() + 1);
+            let n = calls.get();
+            async move { if n < 5 { Err("no route".into()) } else { Ok(n) } }
+        })
+        .await;
+        assert_eq!(res.unwrap(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_long_outage_and_a_switch_give_up() {
+        for (total, at_most) in [(TOTAL, 60), (Duration::ZERO, 0)] {
+            let t0 = crate::rt::Instant::now();
+            let res: Result<(), _> =
+                ride_out_outage(total, &Notify::new(), &AtomicBool::new(false), "init", || async {
+                    Err("no route".into())
+                })
+                .await;
+            assert!(res.unwrap_err().to_string().contains("no route"));
+            assert!(t0.elapsed() <= Duration::from_secs(at_most), "{:?}", t0.elapsed());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_is_not_repeated_for_minutes() {
+        let calls = Cell::new(0);
+        let res: Result<(), _> =
+            ride_out_outage(TOTAL, &Notify::new(), &AtomicBool::new(false), "init", || {
+                calls.set(calls.get() + 1);
+                async { Err(RequestError::new(PlayerErrorKind::Http { status: 404 }, "http 404").into()) }
+            })
+            .await;
+        assert_eq!(client_error_status(res.unwrap_err().as_ref()), Some(404));
+        assert_eq!(calls.get(), 1 + MAX_SEGMENT_REFUSALS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_wait() {
+        let res: Result<(), _> =
+            ride_out_outage(TOTAL, &Notify::new(), &AtomicBool::new(true), "init", || async {
+                panic!("asked although stopped")
+            })
+            .await;
+        assert!(res.is_err());
     }
 }

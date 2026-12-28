@@ -606,6 +606,13 @@ pub fn retarget_direct_output(window: usize) -> Retarget {
     }
     let Some(codec) = live_direct() else { return Retarget::NoLiveCodec };
     let _l = codec.call_lock.lock().unwrap_or_else(|e| e.into_inner());
+    // The host reports the same window again (a resize, a repeated
+    // `surfaceChanged`): nothing to move. Some codecs refuse a switch to the
+    // surface they already have, which cost a pipeline rebuild. The codec
+    // holds a reference, so the address cannot belong to another window.
+    if codec.window.load(std::sync::atomic::Ordering::Acquire) as usize == window {
+        return Retarget::Moved;
+    }
     let st = unsafe { codec.switch_output(window as *mut ndk_sys::ANativeWindow) };
     if st != ndk_sys::media_status_t::AMEDIA_OK {
         log::warn!("[mc-direct] setOutputSurface -> {:?}; the pipeline must be rebuilt", st);
