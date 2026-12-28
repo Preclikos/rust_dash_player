@@ -23,8 +23,8 @@ let package = Package(
         // the zip attached to that tag's GitHub Release.
         .binaryTarget(
             name: "RustPlayerFFI",
-            url: "https://github.com/Preclikos/rust_dash_player/releases/download/ios-v0.3.21/RustPlayerFFI.xcframework.zip",
-            checksum: "ad42fb37e8c87c49ec4538fca7c2699ae357029f21424f3e71fb8947883a4009"
+            url: "https://github.com/Preclikos/rust_dash_player/releases/download/ios-v0.4.0/RustPlayerFFI.xcframework.zip",
+            checksum: "d857620266fa897b4ff57e6aa7dc9b66e21a2812ee515fc30a3b407d709a8dce"
         ),
         .target(
             name: "RustPlayer",
