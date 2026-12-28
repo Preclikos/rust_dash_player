@@ -1657,6 +1657,18 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         }
     }
 
+    /// `playing` is still on screen because the switch to `wanted` could not
+    /// start: make it the selection again, or a repeated request for `wanted`
+    /// would be ignored as already applied. A newer selection stays.
+    fn undo_failed_switch(&self, wanted: &VideoRepresentation, playing: VideoRepresentation) {
+        let mut selected = self.video_representation.lock().unwrap();
+        if selected.as_ref().map(|r| r.id) != Some(wanted.id) {
+            return;
+        }
+        self.change_frame_size(PhysicalSize::new(playing.width, playing.height));
+        *selected = Some(playing);
+    }
+
     /// Install an ABR strategy. `Manual` (the default) leaves track
     /// selection entirely to the consumer. `BandwidthEwma` runs a 1Hz
     /// reconsideration against the measured throughput EWMA.
@@ -2797,7 +2809,10 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
         let abr_switch_at = Arc::clone(&self.abr_switch_at);
         let audio_passthrough = Arc::clone(&self.audio_passthrough);
         let hdr_decode_8bit = Arc::clone(&self.hdr_decode_8bit);
+        // An ABR switch the supervisor could not start: (wanted, still playing).
+        let failed_switch: supervisor::FailedSwitch = Arc::default();
         let play = crate::rt::spawn(async move {
+            let tick_failed_switch = Arc::clone(&failed_switch);
             // ABR tick runs once for the whole play() lifetime (survives
             // every seek/track-switch restart below). On Manual it's a
             // no-op each tick.
@@ -2809,6 +2824,10 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                 loop {
                     tokio::select! {
                         _ = crate::rt::sleep(Duration::from_secs(1)) => {
+                            let failed = tick_failed_switch.lock().unwrap().take();
+                            if let Some((wanted, playing)) = failed {
+                                abr_player.undo_failed_switch(&wanted, playing);
+                            }
                             abr_player.abr_tick();
                         }
                         _ = &mut abr_kill_rx => break,
@@ -3040,6 +3059,7 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                     Arc::clone(&hdr_decode_8bit),
                     ladder_max,
                     Arc::clone(&pending_resume),
+                    Arc::clone(&failed_switch),
                 ));
 
                 let sample_rate = audio_sink.sample_rate();
@@ -3259,15 +3279,12 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
                     return;
                 }
                 *slot = Some(target);
-                stop_flag.store(true, Ordering::Relaxed);
+                // Pause cpal so the NEXT pipeline's first audio sample can
+                // be re-aligned with the new start_time by av_sync_handler.
+                // Otherwise cpal would consume whatever lands in the mpsc
+                // first, racing ahead of the rebuilt video pipeline.
+                interrupt_generation(&stop_flag, &stop, &*audio_sink);
             }
-            audio_sink.flush();
-            // Pause cpal so the NEXT pipeline's first audio sample can
-            // be re-aligned with the new start_time by av_sync_handler.
-            // Otherwise cpal would consume whatever lands in the mpsc
-            // first, racing ahead of the rebuilt video pipeline.
-            audio_sink.set_paused(true);
-            stop.notify_waiters();
         });
     }
 
@@ -3546,6 +3563,20 @@ impl<V: VideoSink, A: AudioSink> Player<V, A> {
             video_sink.change_frame_size(size).await;
         });
     }
+}
+
+/// End the running pipeline generation so the play loop rebuilds it.
+///
+/// Call it with the `seek_target` write lock HELD. The play loop takes that
+/// lock before it starts the next generation, and `stop` is shared by all of
+/// them: a signal sent after the lock (flushing a passthrough AudioTrack can
+/// take longer than the teardown) would end the NEW generation, whose flag is
+/// already clear, as if its stream had run out.
+fn interrupt_generation<A: AudioSink>(stop_flag: &AtomicBool, stop: &Notify, audio_sink: &A) {
+    stop_flag.store(true, Ordering::Relaxed);
+    audio_sink.flush();
+    audio_sink.set_paused(true);
+    stop.notify_waiters();
 }
 
 mod audio_watchdog;
@@ -4180,6 +4211,38 @@ hi
         player.set_subtitle_track(&ass_track(&url));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(player.is_paused());
+    }
+
+    /// A slow audio flush must not push the seek's stop signal past the point
+    /// where the play loop starts the next generation: it would end that one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_seeks_stop_signal_never_reaches_the_next_generation() {
+        let player = test_player();
+        player.audio_renderer.flush_ms.store(150, Ordering::Relaxed);
+        player.seek(Duration::from_secs(5));
+        while !player.stop_flag.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // What the play loop does once the old generation is gone.
+        assert_eq!(player.seek_target.write().await.take(), Some(Duration::from_secs(5)));
+        let next_generation = player.stop.notified();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), next_generation).await.is_err(),
+            "the old seek stopped the new pipeline"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_gives_the_selection_back() {
+        let player = test_player();
+        let rep = |id| crate::tracks::tests::rep(id, 1_000, "hvc1", 1920, 1080);
+        *player.video_representation.lock().unwrap() = Some(rep(2));
+        player.undo_failed_switch(&rep(2), rep(1));
+        assert_eq!(player.video_representation.lock().unwrap().as_ref().unwrap().id, 1);
+        // Picked meanwhile: the newer choice stays.
+        *player.video_representation.lock().unwrap() = Some(rep(3));
+        player.undo_failed_switch(&rep(2), rep(1));
+        assert_eq!(player.video_representation.lock().unwrap().as_ref().unwrap().id, 3);
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 /// while playback is paused, or not scheduled). The wait starts over.
 const POLL_GAP: Duration = Duration::from_millis(250);
 const WARN_EVERY_MS: u64 = 1_000;
+const HELD_BY_PLAYBACK: u32 = 2;
 
 /// One uninterrupted wait for an input buffer. Dropped by the decoder as soon
 /// as input is taken or a frame comes out.
@@ -22,8 +23,14 @@ impl InputWait {
     }
 
     /// Another refusal at `now`; returns the wait so far, ms.
-    pub(crate) fn poll(&mut self, now: Instant) -> u64 {
-        if now.saturating_duration_since(self.last_poll) > POLL_GAP {
+    ///
+    /// `output_held`: decoded pictures the app has not given back. While
+    /// playback runs they drain within a few frames, so several of them mean
+    /// the picture is being held (pause, audio gate, audio stall) and a codec
+    /// with a small output pool rightly takes no input: not its fault, and
+    /// restarting it would not help.
+    pub(crate) fn poll(&mut self, now: Instant, output_held: u32) -> u64 {
+        if output_held >= HELD_BY_PLAYBACK || now.saturating_duration_since(self.last_poll) > POLL_GAP {
             *self = Self::new(now);
         }
         self.last_poll = now;
@@ -50,7 +57,7 @@ mod tests {
         let mut w = InputWait::new(t0);
         let mut waited = 0;
         for i in 1..=1500u64 {
-            waited = w.poll(t0 + Duration::from_millis(2 * i));
+            waited = w.poll(t0 + Duration::from_millis(2 * i), 0);
         }
         assert_eq!(waited, 3_000);
     }
@@ -59,10 +66,23 @@ mod tests {
     fn time_spent_elsewhere_does_not_count() {
         let t0 = Instant::now();
         let mut w = InputWait::new(t0);
-        assert_eq!(w.poll(t0 + Duration::from_millis(100)), 100);
+        assert_eq!(w.poll(t0 + Duration::from_millis(100), 0), 100);
         // Paused for a minute with the frame channel full.
-        assert_eq!(w.poll(t0 + Duration::from_secs(60)), 0);
-        assert_eq!(w.poll(t0 + Duration::from_millis(60_002)), 2);
+        assert_eq!(w.poll(t0 + Duration::from_secs(60), 0), 0);
+        assert_eq!(w.poll(t0 + Duration::from_millis(60_002), 0), 2);
+    }
+
+    #[test]
+    fn a_held_picture_is_not_the_codecs_fault() {
+        let t0 = Instant::now();
+        let mut w = InputWait::new(t0);
+        let at = |ms| t0 + Duration::from_millis(ms);
+        for ms in (0..10_000).step_by(100) {
+            assert_eq!(w.poll(at(ms), 2), 0);
+        }
+        // Playing again: the pictures drain, and a codec that still refuses counts.
+        assert_eq!(w.poll(at(10_000), 1), 100);
+        assert_eq!(w.poll(at(10_200), 0), 300);
     }
 
     #[test]

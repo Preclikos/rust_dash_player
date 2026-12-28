@@ -420,14 +420,23 @@ impl HttpClient {
     ) -> Result<Bytes, BoxError> {
         let interceptor = self.interceptor.load_full();
         let timeout = **self.callback_timeout.load();
-        let prep = match crate::rt::timeout(timeout, interceptor.intercept(url, kind)).await {
-            Ok(Ok(p)) => p,
-            Ok(Err(e)) => return Err(Box::new(interceptor_error(e.as_ref()))),
-            Err(_) => {
-                return Err(Box::new(RequestError::new(
-                    PlayerErrorKind::Interceptor,
-                    format!("interceptor timeout ({}ms)", timeout.as_millis()),
-                )))
+        // One more try after a timeout: the host usually finishes the first call
+        // in the background and answers the second from its cache.
+        let mut tries = 2;
+        let prep = loop {
+            tries -= 1;
+            match crate::rt::timeout(timeout, interceptor.intercept(url.clone(), kind)).await {
+                Ok(Ok(p)) => break p,
+                Ok(Err(e)) => return Err(Box::new(interceptor_error(e.as_ref()))),
+                Err(_) if tries > 0 => {
+                    log::warn!("[net] {kind:?}: interceptor timeout ({}ms), asking once more", timeout.as_millis());
+                }
+                Err(_) => {
+                    return Err(Box::new(RequestError::new(
+                        PlayerErrorKind::Interceptor,
+                        format!("interceptor timeout ({}ms, twice)", timeout.as_millis()),
+                    )))
+                }
             }
         };
 
@@ -664,5 +673,36 @@ mod range_tests {
         assert_eq!(range_len("bytes=500-"), None);
         assert_eq!(range_len("bytes=9-3"), None);
         assert_eq!(range_len("items=0-1"), None);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Hangs on the first call, answers the second (with an error, so that
+    /// no request is sent).
+    struct SlowOnce(AtomicU32);
+
+    #[async_trait::async_trait]
+    impl RequestInterceptor for SlowOnce {
+        async fn intercept(&self, _url: String, _kind: RequestKind) -> Result<PreparedRequest, BoxError> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                std::future::pending::<()>().await;
+            }
+            Err("answered".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_interceptor_is_asked_once_more() {
+        let http = HttpClient::new();
+        http.set_callback_timeout(Duration::from_millis(50));
+        let hook = Arc::new(SlowOnce(AtomicU32::new(0)));
+        http.set_interceptor(hook.clone());
+        let err = http.get("http://x/a".into(), RequestKind::InitSegment).await.unwrap_err();
+        assert!(err.to_string().contains("answered"), "{err}");
+        assert_eq!(hook.0.load(Ordering::SeqCst), 2);
     }
 }

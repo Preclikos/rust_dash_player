@@ -272,6 +272,10 @@ pub(crate) struct SoftSwitch {
     pub keep_ahead_ms: Option<u64>,
 }
 
+/// A switch that could not start, for the ABR tick to take back:
+/// (wanted, still playing).
+pub(super) type FailedSwitch = Arc<StdMutex<Option<(VideoRepresentation, VideoRepresentation)>>>;
+
 /// Long-lived task that owns the video pipeline for a single `play()` call.
 /// It runs one representation's decode at a time and switches on ABR request.
 ///
@@ -334,6 +338,7 @@ pub(super) async fn video_supervisor(
     // starts from this position instead of zero ("continue where we
     // stopped" semantics for the consumer's manual retry).
     pending_resume: Arc<StdMutex<Option<Duration>>>,
+    failed_switch: FailedSwitch,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Direct mode is decided by the window the play() started with.
     let direct = video_window.is_set();
@@ -700,6 +705,7 @@ pub(super) async fn video_supervisor(
                         "[abr] prefetch of repr {} failed; staying on {}: {}",
                         new_repr.id, current_repr.id, e
                     );
+                    *failed_switch.lock().unwrap() = Some((new_repr, current_repr.clone()));
                     continue;
                 }
             },

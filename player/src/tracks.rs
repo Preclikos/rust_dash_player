@@ -939,7 +939,7 @@ fn is_plausible_atmos(signalled: bool, codecs: &str, channels: Option<u32>) -> b
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn atmos_only_for_eac3_with_a_surround_bed() {
         use super::is_plausible_atmos;
@@ -959,7 +959,7 @@ mod tests {
             .expect("stub segment")
     }
 
-    fn rep(id: u32, bandwidth: u64, codecs: &str, w: u32, h: u32) -> VideoRepresentation {
+    pub(crate) fn rep(id: u32, bandwidth: u64, codecs: &str, w: u32, h: u32) -> VideoRepresentation {
         VideoRepresentation {
             id,
             base_url: String::new(),

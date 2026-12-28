@@ -12,6 +12,8 @@ pub(crate) struct TestSink {
     pub(crate) played_ms: AtomicU64,
     /// False makes `played_since_flush_ms` report "no clock at all".
     pub(crate) has_clock: AtomicBool,
+    /// How long `flush` blocks, ms (a passthrough AudioTrack call can).
+    pub(crate) flush_ms: AtomicU64,
 }
 
 impl TestSink {
@@ -19,6 +21,7 @@ impl TestSink {
         Self {
             played_ms: AtomicU64::new(played_ms),
             has_clock: AtomicBool::new(true),
+            flush_ms: AtomicU64::new(0),
         }
     }
 }
@@ -38,7 +41,12 @@ impl AudioSink for TestSink {
             .load(Ordering::Relaxed)
             .then(|| self.played_ms.load(Ordering::Relaxed))
     }
-    fn flush(&self) {}
+    fn flush(&self) {
+        let ms = self.flush_ms.load(Ordering::Relaxed);
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+        }
+    }
     fn stop(&self) -> impl std::future::Future<Output = ()> + Send + '_ {
         async {}
     }

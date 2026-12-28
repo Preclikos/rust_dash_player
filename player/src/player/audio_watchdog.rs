@@ -13,7 +13,7 @@ use tokio::sync::{Notify, RwLock};
 use crate::events::{BufferingReason, PlayerErrorKind, PlayerEvent};
 use crate::renderers::AudioSink;
 
-use super::{report_starvation, StallSide, StarvationTransition, StatsState};
+use super::{interrupt_generation, report_starvation, StallSide, StarvationTransition, StatsState};
 
 /// The audio output's CONSUMED position may stand still this long, while
 /// playback is running and nothing else has declared a stall, before the
@@ -226,11 +226,8 @@ pub(crate) async fn audio_output_watchdog<A: AudioSink>(
                 {
                     let mut slot = seek_target.write().await;
                     *slot = Some(target);
-                    stop_flag.store(true, Ordering::Relaxed);
+                    interrupt_generation(&stop_flag, &stop, &*audio_sink);
                 }
-                audio_sink.flush();
-                audio_sink.set_paused(true);
-                stop.notify_waiters();
                 // This generation is over; the next one gets a fresh watchdog.
                 return;
             }

@@ -466,10 +466,10 @@ unsafe fn register_rendered_callback(codec: *mut ndk_sys::AMediaCodec) {
     ) -> ndk_sys::media_status_t;
     static SYM: std::sync::OnceLock<Option<SetFn>> = std::sync::OnceLock::new();
     let f = SYM.get_or_init(|| {
-        let name = b"AMediaCodec_setOnFrameRenderedCallback ";
+        let name = b"AMediaCodec_setOnFrameRenderedCallback\0";
         let mut sym = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr() as *const _);
         if sym.is_null() {
-            let lib = libc::dlopen(b"libmediandk.so ".as_ptr() as *const _, libc::RTLD_NOW);
+            let lib = libc::dlopen(b"libmediandk.so\0".as_ptr() as *const _, libc::RTLD_NOW);
             if !lib.is_null() {
                 sym = libc::dlsym(lib, name.as_ptr() as *const _);
             }
@@ -1621,11 +1621,11 @@ impl MediaCodecDecoder {
         );
         let now = std::time::Instant::now();
         let wait = self.input_wait.get_or_insert_with(|| super::input_wait::InputWait::new(now));
-        let waited_ms = wait.poll(now);
-        let produced = self.decoded_frame_idx;
         // Which side is stuck: buffers held by the app (queued or waiting to
         // be shown) versus a codec that has them all and does nothing.
         let held = direct.output_held.load(Ordering::Relaxed);
+        let waited_ms = wait.poll(now, held);
+        let produced = self.decoded_frame_idx;
         // Never any output since configure: a codec that lost the race for the
         // Surface. Shorter, nothing was on screen yet.
         if produced == 0 && waited_ms >= 2_000 {
@@ -1793,12 +1793,14 @@ impl MediaCodecDecoder {
                                 }
                             };
                             (
-                                get("width").unwrap_or(self.width as i32) as u32,
-                                get("height").unwrap_or(self.height as i32) as u32,
+                                get("width").unwrap_or(0).max(0) as u32,
+                                get("height").unwrap_or(0).max(0) as u32,
                             )
                         };
-                        self.width = w;
-                        self.height = h;
+                        if w > 0 && h > 0 {
+                            self.width = w;
+                            self.height = h;
+                        }
                         log::info!("[mc-direct] output format: {}x{} (content)", w, h);
                         ndk_sys::AMediaFormat_delete(fmt);
                     }

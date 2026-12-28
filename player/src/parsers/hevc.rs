@@ -79,10 +79,13 @@ pub fn unescape_rbsp(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Colour information extracted from the HEVC SPS (+ its VUI).
+/// Picture size and colour information from the HEVC SPS (+ its VUI).
 /// Field values use the H.273 / HEVC code points.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpsColorInfo {
+pub struct SpsInfo {
+    /// Picture size after the conformance window (what is meant to be seen).
+    pub width: u32,
+    pub height: u32,
     pub bit_depth_luma: u8,
     pub full_range: bool,
     /// H.273 colour_primaries (1 = BT.709, 9 = BT.2020). 2 = unspecified.
@@ -93,9 +96,11 @@ pub struct SpsColorInfo {
     pub matrix_coeffs: u8,
 }
 
-impl Default for SpsColorInfo {
+impl Default for SpsInfo {
     fn default() -> Self {
         Self {
+            width: 0,
+            height: 0,
             bit_depth_luma: 8,
             full_range: false,
             colour_primaries: 2,         // unspecified
@@ -120,9 +125,9 @@ pub const NAL_DV_RPU: u8 = 62;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub const NAL_DV_EL: u8 = 63;
 
-/// Parse colour info from the first SPS found in `nalus` (raw NALU bytes,
+/// Parse the first SPS found in `nalus` (raw NALU bytes,
 /// no start code / length prefix — the shape `parse_hvcc_nalus` returns).
-pub fn parse_sps_color_info(nalus: &[Vec<u8>]) -> Option<SpsColorInfo> {
+pub fn parse_sps_info(nalus: &[Vec<u8>]) -> Option<SpsInfo> {
     nalus
         .iter()
         .find(|n| nal_unit_type(n) == Some(NAL_SPS))
@@ -130,7 +135,7 @@ pub fn parse_sps_color_info(nalus: &[Vec<u8>]) -> Option<SpsColorInfo> {
 }
 
 /// Parse one SPS NAL unit (including the 2-byte NAL header).
-fn parse_sps(nalu: &[u8]) -> Option<SpsColorInfo> {
+fn parse_sps(nalu: &[u8]) -> Option<SpsInfo> {
     // Skip the 2-byte NAL unit header, unescape the RBSP.
     let rbsp = unescape_rbsp(nalu.get(2..)?);
     let mut r = BitReader::new(&rbsp);
@@ -145,14 +150,18 @@ fn parse_sps(nalu: &[u8]) -> Option<SpsColorInfo> {
     if chroma_format_idc == 3 {
         r.u(1)?; // separate_colour_plane_flag
     }
-    r.ue()?; // pic_width_in_luma_samples
-    r.ue()?; // pic_height_in_luma_samples
+    let mut width = r.ue()?;
+    let mut height = r.ue()?;
     if r.flag()? {
-        // conformance_window: left/right/top/bottom offsets
-        r.ue()?;
-        r.ue()?;
-        r.ue()?;
-        r.ue()?;
+        // conformance_window offsets, in chroma samples
+        let (sub_w, sub_h) = match chroma_format_idc {
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        let (left, right, top, bottom) = (r.ue()?, r.ue()?, r.ue()?, r.ue()?);
+        width = width.saturating_sub(left.saturating_add(right).saturating_mul(sub_w));
+        height = height.saturating_sub(top.saturating_add(bottom).saturating_mul(sub_h));
     }
     let bit_depth_luma = 8 + r.ue()? as u8;
     if !(8..=16).contains(&bit_depth_luma) {
@@ -227,7 +236,9 @@ fn parse_sps(nalu: &[u8]) -> Option<SpsColorInfo> {
     r.u(1)?; // sps_temporal_mvp_enabled_flag
     r.u(1)?; // strong_intra_smoothing_enabled_flag
 
-    let mut info = SpsColorInfo {
+    let mut info = SpsInfo {
+        width,
+        height,
         bit_depth_luma,
         ..Default::default()
     };
@@ -556,6 +567,12 @@ mod tests {
         assert_eq!(r.ue(), Some(3));
     }
 
+    /// Exp-Golomb code of `v`, as bits.
+    fn ue(v: u32) -> String {
+        let code = format!("{:b}", v + 1);
+        "0".repeat(code.len() - 1) + &code
+    }
+
     fn bits_to_bytes(bits: &str) -> Vec<u8> {
         let mut bytes = Vec::new();
         for chunk in bits.as_bytes().chunks(8) {
@@ -644,9 +661,10 @@ mod tests {
         bits += "00000000";              // general_level_idc
         bits += "1";                     // sps_seq_parameter_set_id ue = 0
         bits += "010";                   // chroma_format_idc ue = 1 (4:2:0)
-        bits += "1";                     // pic_width ue = 0 (value irrelevant)
-        bits += "1";                     // pic_height ue = 0
-        bits += "0";                     // conformance_window_flag
+        bits += &ue(1920);               // pic_width
+        bits += &ue(1088);               // pic_height
+        bits += "1";                     // conformance_window_flag
+        bits += &(ue(0) + &ue(0) + &ue(0) + &ue(4)); // 4 chroma rows off the bottom
         bits += "011";                   // bit_depth_luma_minus8 ue = 2 -> 10-bit
         bits += "011";                   // bit_depth_chroma_minus8 ue = 2
         bits += "1";                     // log2_max_poc_lsb_minus4 ue = 0
@@ -687,7 +705,8 @@ mod tests {
         let mut nalu = vec![(NAL_SPS << 1), 0x01];
         nalu.extend_from_slice(&bytes);
 
-        let info = parse_sps_color_info(&[nalu]).expect("parse");
+        let info = parse_sps_info(&[nalu]).expect("parse");
+        assert_eq!((info.width, info.height), (1920, 1080));
         assert_eq!(info.bit_depth_luma, 10);
         assert!(!info.full_range);
         assert_eq!(info.colour_primaries, 9);

@@ -159,7 +159,7 @@ impl VideoColorInfo {
 
     /// Build from a parsed SPS, with the hvcC bit depth as fallback.
     pub fn from_sps(
-        sps: Option<crate::parsers::hevc::SpsColorInfo>,
+        sps: Option<crate::parsers::hevc::SpsInfo>,
         hvcc_bit_depth: Option<u8>,
     ) -> Self {
         match sps {

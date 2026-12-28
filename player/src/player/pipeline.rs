@@ -189,8 +189,8 @@ pub(super) async fn video_prefetch(
     // Colour info comes from the SPS VUI — the MPD is not trustworthy here
     // (our test stream signals BT.709 on PQ representations). Fall back to
     // the hvcC bit depth when the SPS doesn't parse.
-    let sps_color = crate::parsers::hevc::parse_sps_color_info(&hvcc_nalus);
-    let color = VideoColorInfo::from_sps(sps_color, parse_hvcc_bit_depth(&init_data));
+    let sps = crate::parsers::hevc::parse_sps_info(&hvcc_nalus);
+    let color = VideoColorInfo::from_sps(sps, parse_hvcc_bit_depth(&init_data));
     if color.bit_depth != 8 || color.is_hdr() {
         log::info!(
             "video: {}-bit, transfer={:?}, bt2020={}, full_range={} (SPS VUI {})",
@@ -198,9 +198,18 @@ pub(super) async fn video_prefetch(
             color.transfer,
             color.bt2020,
             color.full_range,
-            if sps_color.is_some() { "parsed" } else { "missing — hvcC fallback" },
+            if sps.is_some() { "parsed" } else { "missing — hvcC fallback" },
         );
     }
+
+    // Some manifests leave the size out; a decoder cannot be configured for 0x0.
+    let (width, height) = match sps {
+        Some(s) if repr.width == 0 || repr.height == 0 => {
+            log::info!("video: the manifest has no picture size, the stream says {}x{}", s.width, s.height);
+            (s.width, s.height)
+        }
+        _ => (repr.width, repr.height),
+    };
 
     let track_crypto = setup_track_crypto(&init_data, decryptor, "video").await?;
 
@@ -250,8 +259,8 @@ pub(super) async fn video_prefetch(
     ));
 
     Ok(VideoPrefetch {
-        width: repr.width,
-        height: repr.height,
+        width,
+        height,
         init_data,
         hvcc_nalus,
         decoder_config_record,

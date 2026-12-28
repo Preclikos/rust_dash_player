@@ -3,6 +3,30 @@
 One version line for all platforms (see `docs/RELEASING.md`). Desktop hosts
 pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
 
+## Unreleased
+
+### All platforms
+
+- **A seek no longer kills the pipeline it asked for.** The seek (and the
+  audio watchdog) sent its stop signal after flushing the audio output. With
+  passthrough that call can take longer than the teardown, and the signal then
+  ended the new pipeline instead: the picture stopped with a full buffer and
+  no error. The signal now goes out before the next pipeline can start.
+- **A failed quality switch is taken back.** The new quality stayed recorded
+  as selected although the old one kept playing, so ABR never asked for it
+  again; on a slowing line that ended in stalls.
+- **The request hook is asked a second time after a timeout.** One slow answer
+  (10 s) used to fail the whole start.
+- **A manifest without picture size plays.** The size comes from the stream
+  (SPS) instead of 0x0.
+
+### Android
+
+- **A held picture is not a stuck decoder.** While the picture is paused or
+  waits for audio, a codec with few output buffers takes no input. After 3 s
+  that was treated as a fault and the decoder was restarted, three times in a
+  row, then playback failed.
+
 ## 0.3.21
 
 ### All platforms
