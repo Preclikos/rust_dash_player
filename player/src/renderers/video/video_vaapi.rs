@@ -75,62 +75,17 @@ impl PixelFormat {
     /// so it should be supported by all software, and may be used as the default format.
     pub const NV12: Self = f(b"NV12");
 
-    /// Planar YUV 4:2:0 pixel format, with U and V swapped compared to `NV12`.
-    pub const NV21: Self = f(b"NV21");
-
     /// 10-bit planar YUV 4:2:0 — same layout as NV12 but each sample is stored
     /// in the high 10 bits of a 16-bit container. The HEVC Main 10 / HDR10
     /// hardware path produces this; the low 6 bits are unused padding.
     pub const P010: Self = f(b"P010");
 
-    /// Interleaved YUV 4:2:2, stored in memory as `yyyyyyyy uuuuuuuu YYYYYYYY vvvvvvvv`.
-    ///
-    /// `uuuuuuuu` and `vvvvvvvv` are shared by 2 horizontally neighboring pixels.
-    ///
-    /// Also known as [`YUYV`](Self::YUYV).
-    pub const YUY2: Self = f(b"YUY2");
-
-    /// Identical to [`YUY2`](Self::YUY2).
-    pub const YUYV: Self = f(b"YUYV");
-
-    /// Interleaved YUV 4:2:2, stored in memory as `uuuuuuuu yyyyyyyy vvvvvvvv YYYYYYYY`.
-    ///
-    /// `uuuuuuuu` and `vvvvvvvv` are shared by 2 neighboring pixels.
-    pub const UYVY: Self = f(b"UVYV");
-
-    /// `RGBA`: Packed 8-bit RGBA, stored in memory as `aaaaaaaa bbbbbbbb gggggggg rrrrrrrr`.
-    pub const RGBA: Self = f(b"RGBA");
-
-    /// `ARGB`: Packed 8-bit RGBA, stored in memory as `bbbbbbbb gggggggg rrrrrrrr aaaaaaaa`.
-    pub const ARGB: Self = f(b"ARGB");
-
-    /// Packed 8-bit RGBX.
-    ///
-    /// The X channel has unspecified values.
-    pub const RGBX: Self = f(b"RGBX");
-
-    /// Packed 8-bit BGRA.
-    pub const BGRA: Self = f(b"BGRA");
-
-    /// Packed 8-bit BGRX.
-    ///
-    /// The X channel has unspecified values.
-    pub const BGRX: Self = f(b"BGRX");
-
     pub const fn from_bytes(fourcc: [u8; 4]) -> Self {
         Self(u32::from_le_bytes(fourcc))
     }
 
-    pub const fn from_u32_le(fourcc: u32) -> Self {
-        Self(fourcc)
-    }
-
     pub const fn to_bytes(self) -> [u8; 4] {
         self.0.to_le_bytes()
-    }
-
-    pub const fn to_u32_le(self) -> u32 {
-        self.0
     }
 
     /// Vulkan multi-planar format matching this VAAPI surface fourcc.

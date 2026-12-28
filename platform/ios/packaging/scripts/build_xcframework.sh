@@ -69,7 +69,8 @@ build_lib() {
 
     # Merge bridge + all FFmpeg static libs into one library for this arch.
     local merged="$OUT_DIR/librustplayer-$rust_target.a"
-    libtool -static -o "$merged" "$staticlib" "$ffprefix"/lib/*.a >&2
+    # Objects without symbols are normal here (code for other systems): not worth a warning each.
+    libtool -static -no_warning_for_no_symbols -o "$merged" "$staticlib" "$ffprefix"/lib/*.a >&2
     echo "$merged"
 }
 
