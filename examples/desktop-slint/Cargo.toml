@@ -24,7 +24,7 @@ env_logger = "0.11"
 # must be ONE crate for `slint::Image::try_from(wgpu::Texture)` to accept the
 # player's texture (the product host carries the same patch).
 [patch.crates-io]
-wgpu = { git = "https://github.com/Preclikos/wgpu.git", tag = "v30.0.1-fork" }
+wgpu = { git = "https://github.com/Preclikos/wgpu.git", tag = "v30.0.2-fork" }
 
 # Mirror the engine workspace's dev-profile opt so decryption isn't 4 s/segment.
 [profile.dev.package.aes]

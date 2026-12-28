@@ -19,6 +19,12 @@ pin `desktop-vX.Y.Z`; Android, iOS and web consume the published packages.
   (10 s) used to fail the whole start.
 - **A manifest without picture size plays.** The size comes from the stream
   (SPS) instead of 0x0.
+- **wgpu fork 30.0.2** (was 30.0.1; our patches are unchanged). Fixes a
+  use-after-free when a device is lost and a texture leak on a failed surface
+  acquire. On macOS and iOS SDR surfaces are now tagged sRGB: colours on
+  wide-gamut displays are less saturated than before, as they should be.
+  Hosts that share the device (`desktop-vX.Y.Z`) must patch wgpu to the same
+  tag, `v30.0.2-fork`.
 
 ### Web TVs (Tizen, webOS)
 

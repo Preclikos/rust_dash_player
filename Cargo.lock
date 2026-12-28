@@ -2165,8 +2165,8 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "naga"
-version = "30.0.1"
-source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.1-fork#26ef813349304db53caace82e6e007ab8af84bdb"
+version = "30.0.2"
+source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.2-fork#254b1924f55dabb71a13e1a25715e342a2f8dc6d"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -2190,8 +2190,8 @@ dependencies = [
 
 [[package]]
 name = "naga-types"
-version = "30.0.1"
-source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.1-fork#26ef813349304db53caace82e6e007ab8af84bdb"
+version = "30.0.2"
+source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.2-fork#254b1924f55dabb71a13e1a25715e342a2f8dc6d"
 dependencies = [
  "hashbrown 0.17.1",
  "indexmap",
@@ -4477,8 +4477,8 @@ dependencies = [
 
 [[package]]
 name = "wgpu"
-version = "30.0.1"
-source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.1-fork#26ef813349304db53caace82e6e007ab8af84bdb"
+version = "30.0.2"
+source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.2-fork#254b1924f55dabb71a13e1a25715e342a2f8dc6d"
 dependencies = [
  "arrayvec",
  "bitflags 2.13.2",
@@ -4506,8 +4506,8 @@ dependencies = [
 
 [[package]]
 name = "wgpu-core"
-version = "30.0.1"
-source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.1-fork#26ef813349304db53caace82e6e007ab8af84bdb"
+version = "30.0.2"
+source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.2-fork#254b1924f55dabb71a13e1a25715e342a2f8dc6d"
 dependencies = [
  "arrayvec",
  "bit-set",
@@ -4540,40 +4540,40 @@ dependencies = [
 
 [[package]]
 name = "wgpu-core-deps-apple"
-version = "30.0.1"
-source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.1-fork#26ef813349304db53caace82e6e007ab8af84bdb"
+version = "30.0.2"
+source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.2-fork#254b1924f55dabb71a13e1a25715e342a2f8dc6d"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-core-deps-emscripten"
-version = "30.0.1"
-source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.1-fork#26ef813349304db53caace82e6e007ab8af84bdb"
+version = "30.0.2"
+source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.2-fork#254b1924f55dabb71a13e1a25715e342a2f8dc6d"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-core-deps-wasm"
-version = "30.0.1"
-source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.1-fork#26ef813349304db53caace82e6e007ab8af84bdb"
+version = "30.0.2"
+source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.2-fork#254b1924f55dabb71a13e1a25715e342a2f8dc6d"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-core-deps-windows-linux-android"
-version = "30.0.1"
-source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.1-fork#26ef813349304db53caace82e6e007ab8af84bdb"
+version = "30.0.2"
+source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.2-fork#254b1924f55dabb71a13e1a25715e342a2f8dc6d"
 dependencies = [
  "wgpu-hal",
 ]
 
 [[package]]
 name = "wgpu-hal"
-version = "30.0.1"
-source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.1-fork#26ef813349304db53caace82e6e007ab8af84bdb"
+version = "30.0.2"
+source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.2-fork#254b1924f55dabb71a13e1a25715e342a2f8dc6d"
 dependencies = [
  "android_system_properties",
  "arrayvec",
@@ -4627,8 +4627,8 @@ dependencies = [
 
 [[package]]
 name = "wgpu-naga-bridge"
-version = "30.0.1"
-source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.1-fork#26ef813349304db53caace82e6e007ab8af84bdb"
+version = "30.0.2"
+source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.2-fork#254b1924f55dabb71a13e1a25715e342a2f8dc6d"
 dependencies = [
  "naga",
  "wgpu-types",
@@ -4636,8 +4636,8 @@ dependencies = [
 
 [[package]]
 name = "wgpu-types"
-version = "30.0.1"
-source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.1-fork#26ef813349304db53caace82e6e007ab8af84bdb"
+version = "30.0.2"
+source = "git+https://github.com/Preclikos/wgpu.git?tag=v30.0.2-fork#254b1924f55dabb71a13e1a25715e342a2f8dc6d"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
