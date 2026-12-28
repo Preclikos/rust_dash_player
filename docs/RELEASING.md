@@ -34,6 +34,15 @@ ever reused. Release it with
 `scripts/release.sh --version 0.2.0 --wait-and-bump-ios` (a plain run would
 compute 0.1.61).
 
+## Migrating to 0.4.0
+
+| Platform | What to change |
+|---|---|
+| Android, iOS | the version only |
+| Web (npm) | the version; `^0.3.x` does not take 0.4.0 by itself |
+| Web TV | `tizen` is `webtv`: see the changelog for the new file and global names |
+| Desktop (cargo) | `tag = "desktop-v0.4.0"` together with the wgpu patch tag `v30.0.2-fork` |
+
 ## Changelog
 
 Add the release's entry to `CHANGELOG.md` (what changed for integrators,
